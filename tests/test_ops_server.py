@@ -426,6 +426,55 @@ def test_fetch_failed_traces_and_spans_expose_neon_run_id(monkeypatch: pytest.Mo
     assert spans["run_id"] == "run-1"
 
 
+RUN_ID_FIXTURE = "85c50892-b445-4b7f-8b6b-3b2a3a2b22e0"
+TRACE_ID_FIXTURE = "07ca46f515dae70be7a0fc4b1d32b11c"
+
+
+def _capture_trace_queries(monkeypatch: pytest.MonkeyPatch, observations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk")
+    calls: list[dict[str, Any]] = []
+
+    def fake_fetch(params: dict[str, Any]) -> list[dict[str, Any]]:
+        calls.append(dict(params))
+        return observations
+
+    monkeypatch.setattr("src.mcp_server.ops_server._fetch_observations", fake_fetch)
+    return calls
+
+
+def test_trace_id_fixture_matches_real_pickforme_run():
+    assert _trace_id_for_run(RUN_ID_FIXTURE) == TRACE_ID_FIXTURE
+
+
+def test_get_trace_spans_accepts_neon_run_id_and_derives_trace_id(monkeypatch: pytest.MonkeyPatch):
+    """傳入帶連字號的 Neon run_id 時，必須換算成 Langfuse trace id 再查，而不是原樣查到 0 筆。"""
+    calls = _capture_trace_queries(monkeypatch, [])
+    result = get_trace_spans(RUN_ID_FIXTURE)
+    assert calls[0]["traceId"] == TRACE_ID_FIXTURE
+    assert result["trace_id"] == TRACE_ID_FIXTURE
+    assert result["run_id"] == RUN_ID_FIXTURE
+    assert result["trace_id_source"] == "derived_from_run_id"
+
+
+def test_get_trace_spans_normalizes_uppercase_run_id(monkeypatch: pytest.MonkeyPatch):
+    calls = _capture_trace_queries(monkeypatch, [])
+    result = get_trace_spans("  " + RUN_ID_FIXTURE.upper() + " ")
+    assert calls[0]["traceId"] == TRACE_ID_FIXTURE
+    assert result["run_id"] == RUN_ID_FIXTURE
+
+
+def test_get_trace_spans_passes_hex_trace_id_through(monkeypatch: pytest.MonkeyPatch):
+    observations = [{"traceId": TRACE_ID_FIXTURE, "name": "handle-user-request", "metadata": {"run_id": RUN_ID_FIXTURE}}]
+    calls = _capture_trace_queries(monkeypatch, observations)
+    result = get_trace_spans(TRACE_ID_FIXTURE)
+    assert calls[0]["traceId"] == TRACE_ID_FIXTURE
+    assert result["trace_id"] == TRACE_ID_FIXTURE
+    assert result["trace_id_source"] == "input"
+    assert result["run_id"] == RUN_ID_FIXTURE
+    assert result["span_count"] == 1
+
+
 def test_eval_case_stores_run_id_and_derived_trace_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("TRIAGE_EVAL_CASES_DIR", str(tmp_path))
     res = save_eval_case(case_id="case-1", title="t", root_cause="r", run_id="run-1")

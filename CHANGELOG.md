@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Fixed
+- **`get_trace_spans` 收到 Neon run_id 時查不到 trace（`src/mcp_server/ops_server.py`、`skills/triage-langfuse-trace.md`）**：
+  - 原本帶連字號的 PickForMe `run_id` 會被原樣當成 Langfuse trace id 查詢，回傳 0 筆且不報錯，排查時容易誤判成「這筆沒有 trace」。
+  - 輸入可解析為帶連字號的 UUID 時，先用 `_trace_id_for_run()` 換算成 trace id 再查（例如 `85c50892-…-3b2a3a2b22e0` → `07ca46f515dae70be7a0fc4b1d32b11c`）；32 位 hex trace id 照原樣查詢。
+  - 回傳新增 `trace_id_source`（`input` / `derived_from_run_id`），且換算時 `run_id` 一定會有值。
+
 ### Added
 - **PickForMe Langfuse ↔ Neon 同一個 run_id 對應（`src/mcp_server/ops_server.py`、`src/harness.py`、`skills/triage-langfuse-trace.md`、`skills/triage-eval-capture.md`）**，計畫見 `docs/superpowers/plans/2026-12-21-langfuse-neon-run-id-linking.md`：
   - `fetch_failed_traces` / `get_trace_spans` 回傳 trace metadata 中的 `run_id`；`fetch_failed_traces` 以名稱 `handle-user-request` 辨識 root。
