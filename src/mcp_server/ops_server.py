@@ -59,7 +59,7 @@ def _resolve_trace_id(value: str) -> tuple[str, str | None]:
     """把 get_trace_spans 的輸入解析成 (Langfuse trace id, Neon run_id 或 None)。
 
     帶連字號、可解析為 UUID 的字串視為 PickForMe Neon run_id，正規化後換算 trace id；
-    Langfuse trace id 為 32 位小寫 hex（無連字號），其餘輸入一律原樣當 trace id 查詢。
+    Langfuse trace id 為 32 位小寫 hex（無連字號），32 位 hex 一律轉小寫；其餘輸入原樣當 trace id 查詢。
     """
     text = (value or "").strip()
     if "-" in text:
@@ -68,6 +68,8 @@ def _resolve_trace_id(value: str) -> tuple[str, str | None]:
         except ValueError:
             return text, None
         return _trace_id_for_run(run_id) or text, run_id
+    if re.fullmatch(r"[0-9a-fA-F]{32}", text):
+        return text.lower(), None
     return text, None
 
 
@@ -241,7 +243,7 @@ def get_trace_spans(trace_id: str, days: int = 7) -> dict[str, Any]:
     """Fetch detailed spans/observations for a PickForMe request from Langfuse.
 
     `trace_id` accepts either ID form:
-    - Langfuse trace id (32 lowercase hex chars, no hyphens): queried as-is.
+    - Langfuse trace id (32 hex chars, no hyphens): lowercased, then queried; other custom ids are queried as-is.
     - PickForMe Neon run_id (hyphenated UUID): converted to its trace id (sha256(run_id)[:16] hex) first.
     The result reports `trace_id`, `run_id` and `trace_id_source` ("input" or "derived_from_run_id").
     """

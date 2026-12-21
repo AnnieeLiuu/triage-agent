@@ -12,7 +12,7 @@ description: 排查 PickForMe 最近請求經過、輸出異常、缺資料（�
 - **Langfuse 只留摘要**（耗時、錯誤等級、模型、token、輸入輸出長度與預覽）：用來找出哪一次請求、哪一步出錯。
 - **Neon 是完整紀錄**：步驟完整輸入輸出在 `agent_steps`，完整 LLM prompt／回覆在 `agent_llm_calls`。
 - **同一個 ID**：`fetch_failed_traces` / `get_trace_spans` 回傳的 `run_id` 就是 Neon `run_id`；`get_recent_agent_runs` 回傳的 `langfuse_trace_id` 可直接丟給 `get_trace_spans`。
-- **`get_trace_spans` 兩種 ID 都可以傳**：Langfuse trace id（32 位小寫 hex、無連字號）會原樣查詢；Neon `run_id`（帶連字號的 UUID，例如 `85c50892-b445-4b7f-8b6b-3b2a3a2b22e0`）會先換算成 trace id（`sha256(run_id)` 前 16 bytes 的 hex，例如 `07ca46f515dae70be7a0fc4b1d32b11c`）再查。回傳的 `trace_id_source` 會標明 `input` 或 `derived_from_run_id`。trace id 與 run_id 不同，**不可**把 run_id 當成 trace id 比對。
+- **`get_trace_spans` 兩種 ID 都可以傳**：Langfuse trace id（32 位 hex、無連字號）會轉小寫後查詢；Neon `run_id`（帶連字號的 UUID，例如 `85c50892-b445-4b7f-8b6b-3b2a3a2b22e0`）會先換算成 trace id（`sha256(run_id)` 前 16 bytes 的 hex，例如 `07ca46f515dae70be7a0fc4b1d32b11c`）再查。回傳的 `trace_id_source` 會標明 `input` 或 `derived_from_run_id`。trace id 與 run_id 不同，**不可**把 run_id 當成 trace id 比對。
 
 ## 排查步驟
 1. **調閱 Neon 執行步驟（看全貌）**：呼叫 `get_recent_agent_runs`（必要時帶 `query`、`chat_id` 或 `run_id` 過濾），比對各 step 的 `tool_input` 與 `tool_output`（例如前後步驟清單數量或欄位變化）與 `error_message`。

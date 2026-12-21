@@ -475,6 +475,19 @@ def test_get_trace_spans_passes_hex_trace_id_through(monkeypatch: pytest.MonkeyP
     assert result["span_count"] == 1
 
 
+def test_get_trace_spans_lowercases_uppercase_hex_trace_id(monkeypatch: pytest.MonkeyPatch):
+    calls = _capture_trace_queries(monkeypatch, [])
+    result = get_trace_spans(TRACE_ID_FIXTURE.upper())
+    assert calls[0]["traceId"] == TRACE_ID_FIXTURE
+    assert result["trace_id_source"] == "input"
+
+
+def test_get_trace_spans_keeps_non_hex_custom_trace_id_case(monkeypatch: pytest.MonkeyPatch):
+    calls = _capture_trace_queries(monkeypatch, [])
+    get_trace_spans("Custom-Trace-ABC")
+    assert calls[0]["traceId"] == "Custom-Trace-ABC"
+
+
 def test_eval_case_stores_run_id_and_derived_trace_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("TRIAGE_EVAL_CASES_DIR", str(tmp_path))
     res = save_eval_case(case_id="case-1", title="t", root_cause="r", run_id="run-1")
