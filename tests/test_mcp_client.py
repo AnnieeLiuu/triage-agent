@@ -30,6 +30,7 @@ def test_mcp_stdio_list_tools_and_permissions():
         "check_neon_health",
         "get_recent_agent_runs",
         "get_agent_step_detail",
+        "get_agent_llm_calls",
         "check_llm_providers",
         "list_pickforme_files",
         "search_pickforme_code",
@@ -42,6 +43,7 @@ def test_mcp_stdio_list_tools_and_permissions():
     assert specs["check_neon_health"].permission == ToolPermission.READ
     assert specs["get_recent_agent_runs"].permission == ToolPermission.READ
     assert specs["get_agent_step_detail"].permission == ToolPermission.READ
+    assert specs["get_agent_llm_calls"].permission == ToolPermission.READ
     assert specs["check_llm_providers"].permission == ToolPermission.READ
     assert specs["list_pickforme_files"].permission == ToolPermission.READ
     assert specs["search_pickforme_code"].permission == ToolPermission.READ

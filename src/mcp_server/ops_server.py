@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -30,12 +31,41 @@ TOOL_PERMISSIONS: dict[str, str] = {
     "check_neon_health": "READ",
     "get_recent_agent_runs": "READ",
     "get_agent_step_detail": "READ",
+    "get_agent_llm_calls": "READ",
     "check_llm_providers": "READ",
     "list_pickforme_files": "READ",
     "search_pickforme_code": "READ",
     "read_pickforme_file": "READ",
     "save_eval_case": "WRITE",
 }
+
+
+PICKFORME_ROOT_TRACE_NAME = "handle-user-request"
+
+
+def _trace_id_for_run(run_id: Any) -> str | None:
+    """PickForMe Langfuse trace id = sha256(str(run_id)) 前 16 bytes (hex)，與 Langfuse.create_trace_id(seed=run_id) 相同。
+
+    PickForMe (src/services/telemetry.py: trace_id_for_run) 以 Neon run_id 推導 trace id；此處以 hashlib 重算，
+    不依賴本機安裝的 Langfuse SDK 版本。
+    """
+    if not run_id:
+        return None
+    return hashlib.sha256(str(run_id).encode("utf-8")).digest()[:16].hex()
+
+
+def _run_id_from_metadata(metadata: Any) -> str | None:
+    """取出 Langfuse observation metadata 中的 PickForMe run_id (Neon agent_runs.run_id)。"""
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            return None
+    if isinstance(metadata, dict):
+        value = metadata.get("run_id")
+        if value:
+            return str(value)
+    return None
 
 
 def _get_langfuse_auth() -> tuple[str, str, str] | None:
@@ -129,7 +159,7 @@ def fetch_failed_traces(limit: int = 10, days: int = 7, only_errors: bool = Fals
     to_iso = now.isoformat().replace("+00:00", "Z")
 
     params: dict[str, Any] = {
-        "fields": "core,basic,io",
+        "fields": "core,basic,io,metadata",
         "fromStartTime": from_iso,
         "toStartTime": to_iso,
         "limit": max(1, min(limit * 5, 100)),
@@ -163,11 +193,17 @@ def fetch_failed_traces(limit: int = 10, days: int = 7, only_errors: bool = Fals
                 "output_preview": _truncate_io(obs.get("output"), max_chars=300),
                 "observation_count": 0,
                 "has_error": False,
+                "run_id": None,
             },
         )
         entry["observation_count"] += 1
+        run_id = _run_id_from_metadata(obs.get("metadata"))
+        if run_id and not entry["run_id"]:
+            entry["run_id"] = run_id
         # Prefer root observation's input/output when available
-        if obs.get("parentObservationId") is None and obs.get("input") is not None:
+        # (以 trace_context 建立的 PickForMe root 可能帶遠端 parent id，因此也以名稱辨識)
+        is_root = obs.get("parentObservationId") is None or obs.get("name") == PICKFORME_ROOT_TRACE_NAME
+        if is_root and obs.get("input") is not None:
             entry["input_preview"] = _truncate_io(obs.get("input"), max_chars=300)
             entry["output_preview"] = _truncate_io(obs.get("output"), max_chars=300)
             entry["name"] = obs.get("name") or entry["name"]
@@ -229,8 +265,10 @@ def get_trace_spans(trace_id: str, days: int = 7) -> dict[str, Any]:
         }
         for obs in observations
     ]
+    run_id = next((rid for rid in (_run_id_from_metadata(obs.get("metadata")) for obs in observations) if rid), None)
     return {
         "trace_id": trace_id,
+        "run_id": run_id,
         "span_count": len(spans),
         "spans": spans,
     }
@@ -378,6 +416,7 @@ def get_recent_agent_runs(
         results.append(
             {
                 "run_id": rid,
+                "langfuse_trace_id": _trace_id_for_run(rid),
                 "chat_id": r_row[1],
                 "user_query": r_row[2],
                 "model_used": r_row[3],
@@ -427,6 +466,7 @@ def get_agent_step_detail(
 
     return {
         "run_id": run_id,
+        "langfuse_trace_id": _trace_id_for_run(run_id),
         "step_number": step_number,
         "action_type": row[0],
         "tool_name": row[1],
@@ -435,6 +475,82 @@ def get_agent_step_detail(
         "latency_ms": row[4],
         "error_message": row[5],
         "created_at": row[6].isoformat() if row[6] else None,
+    }
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def get_agent_llm_calls(
+    run_id: str,
+    call_index: int | None = None,
+    offset: int = 0,
+    max_chars: int = 8000,
+) -> dict[str, Any]:
+    """Fetch PickForMe full LLM prompts/completions for a run from Neon agent_llm_calls (Langfuse keeps summaries only).
+
+    Without call_index: list every call of the run with compacted prompt/completion.
+    With call_index: return that call's full prompt and completion (supports offset pagination).
+    """
+    dsn = os.getenv("DATABASE_URL", "").strip()
+    if not dsn:
+        return {"error": "DATABASE_URL is not configured."}
+
+    try:
+        import psycopg
+
+        with psycopg.connect(dsn, connect_timeout=5) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT to_regclass('public.agent_llm_calls') IS NOT NULL")
+                exists_row = cur.fetchone()
+                if not exists_row or not exists_row[0]:
+                    return {
+                        "run_id": run_id,
+                        "error": "agent_llm_calls table not found; run PickForMe `python -m src.db.init_db` first.",
+                    }
+                cur.execute(
+                    """
+                    SELECT call_index, model, prompt, completion, prompt_tokens, completion_tokens,
+                           total_tokens, latency_ms, status, error_message, created_at
+                    FROM agent_llm_calls
+                    WHERE run_id = %s
+                    ORDER BY call_index ASC, created_at ASC
+                    """,
+                    (run_id,),
+                )
+                rows = cur.fetchall()
+    except Exception as exc:
+        return {"run_id": run_id, "error": f"Failed to query agent_llm_calls: {exc}"}
+
+    def _meta(row: Any) -> dict[str, Any]:
+        return {
+            "call_index": row[0],
+            "model": row[1],
+            "prompt_tokens": row[4],
+            "completion_tokens": row[5],
+            "total_tokens": row[6],
+            "latency_ms": row[7],
+            "status": row[8],
+            "error_message": row[9],
+            "created_at": row[10].isoformat() if row[10] else None,
+        }
+
+    base = {"run_id": run_id, "langfuse_trace_id": _trace_id_for_run(run_id)}
+    if call_index is None:
+        return {
+            **base,
+            "call_count": len(rows),
+            "calls": [
+                {**_meta(row), "prompt": _compact_io(row[2]), "completion": _compact_io(row[3])} for row in rows
+            ],
+        }
+
+    target = next((row for row in rows if row[0] == call_index), None)
+    if target is None:
+        return {**base, "call_index": call_index, "error": "LLM call not found."}
+    return {
+        **base,
+        **_meta(target),
+        "prompt": _paginate_text(target[2], offset=offset, max_chars=max_chars),
+        "completion": _paginate_text(target[3], offset=offset, max_chars=max_chars),
     }
 
 
@@ -626,8 +742,13 @@ def save_eval_case(
     trace_id: str | None = None,
     reproduction_input: dict[str, Any] | None = None,
     expected_behavior: str = "",
+    run_id: str | None = None,
 ) -> dict[str, Any]:
-    """Save a verified incident root cause as a structured JSON eval case in evals/cases/."""
+    """Save a verified incident root cause as a structured JSON eval case in evals/cases/.
+
+    Store both ids: run_id (Neon, full record) and trace_id (Langfuse). When only run_id is given,
+    trace_id is derived from it.
+    """
     safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", case_id).strip("-")
     if not safe_id:
         raise ValueError("case_id must contain at least one alphanumeric character.")
@@ -641,7 +762,8 @@ def save_eval_case(
         "case_id": safe_id,
         "title": title,
         "root_cause": root_cause,
-        "trace_id": trace_id,
+        "run_id": run_id,
+        "trace_id": trace_id or _trace_id_for_run(run_id),
         "reproduction_input": reproduction_input or {},
         "expected_behavior": expected_behavior,
         "created_at": datetime.now(timezone.utc).isoformat(),

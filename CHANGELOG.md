@@ -5,6 +5,11 @@
 ## [Unreleased]
 
 ### Added
+- **PickForMe Langfuse ↔ Neon 同一個 run_id 對應（`src/mcp_server/ops_server.py`、`src/harness.py`、`skills/triage-langfuse-trace.md`、`skills/triage-eval-capture.md`）**，計畫見 `docs/superpowers/plans/2026-12-21-langfuse-neon-run-id-linking.md`：
+  - `fetch_failed_traces` / `get_trace_spans` 回傳 trace metadata 中的 `run_id`；`fetch_failed_traces` 以名稱 `handle-user-request` 辨識 root。
+  - `get_recent_agent_runs` / `get_agent_step_detail` 回傳由 `run_id` 推導的 `langfuse_trace_id`。
+  - 新增 READ 工具 `get_agent_llm_calls`，讀取 PickForMe Neon `agent_llm_calls` 的完整 LLM prompt／回覆（Langfuse 只留摘要）。
+  - `save_eval_case` 新增 `run_id`，只給 `run_id` 時自動推導 `trace_id`。
 - **Langfuse 追蹤與 ReAct 回合級 Token 統計（`src/telemetry.py`、`src/harness.py`、`src/telegram_server.py`、`cli.py`）**：
   - 新增 `src/telemetry.py`（提供零網路請求的 `NoOpSpan` 防護與 `TelemetryManager`），在執行排查時記錄完整 Langfuse Trace、Step Span、Tool 子 Span 與 LLM Generation。
   - `LLMResponse` 支援 `model` 與 `usage`（自動由 Gemini `resp.usage_metadata` 或 Groq `usage` 擷取 Prompt / Completion / Total tokens）。

@@ -13,7 +13,8 @@ description: 將已確認根因的失敗案例整理成結構化 JSON，並透�
    - `case_id`：簡短且具描述性的 slug（例如 `fsm-stage2-empty-places-tokyo`）。
    - `title`：一句話描述問題。
    - `root_cause`：已驗證的根因摘要（不可猜測未驗證的細節）。
-   - `trace_id`：相關聯的 Langfuse Trace ID（若有）。
+   - `run_id`：PickForMe Neon `agent_runs.run_id`（完整紀錄，優先提供）。
+   - `trace_id`：相關聯的 Langfuse Trace ID（若有；只給 `run_id` 時會自動推導）。
    - `reproduction_input`：重現該問題的輸入結構（例如使用者查詢與條件）。
    - `expected_behavior`：修復後應該展現的正確行為。
 2. **呼叫寫入工具**：呼叫 `save_eval_case(...)`。
