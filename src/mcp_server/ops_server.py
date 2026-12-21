@@ -8,6 +8,7 @@ import json
 import os
 import re
 import time
+import uuid
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -52,6 +53,24 @@ def _trace_id_for_run(run_id: Any) -> str | None:
     if not run_id:
         return None
     return hashlib.sha256(str(run_id).encode("utf-8")).digest()[:16].hex()
+
+
+def _resolve_trace_id(value: str) -> tuple[str, str | None]:
+    """把 get_trace_spans 的輸入解析成 (Langfuse trace id, Neon run_id 或 None)。
+
+    帶連字號、可解析為 UUID 的字串視為 PickForMe Neon run_id，正規化後換算 trace id；
+    Langfuse trace id 為 32 位小寫 hex（無連字號），32 位 hex 一律轉小寫；其餘輸入原樣當 trace id 查詢。
+    """
+    text = (value or "").strip()
+    if "-" in text:
+        try:
+            run_id = str(uuid.UUID(text))
+        except ValueError:
+            return text, None
+        return _trace_id_for_run(run_id) or text, run_id
+    if re.fullmatch(r"[0-9a-fA-F]{32}", text):
+        return text.lower(), None
+    return text, None
 
 
 def _run_id_from_metadata(metadata: Any) -> str | None:
@@ -221,9 +240,18 @@ def fetch_failed_traces(limit: int = 10, days: int = 7, only_errors: bool = Fals
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def get_trace_spans(trace_id: str, days: int = 7) -> dict[str, Any]:
-    """Fetch detailed spans/observations for a specific Langfuse trace_id."""
+    """Fetch detailed spans/observations for a PickForMe request from Langfuse.
+
+    `trace_id` accepts either ID form:
+    - Langfuse trace id (32 hex chars, no hyphens): lowercased, then queried; other custom ids are queried as-is.
+    - PickForMe Neon run_id (hyphenated UUID): converted to its trace id (sha256(run_id)[:16] hex) first.
+    The result reports `trace_id`, `run_id` and `trace_id_source` ("input" or "derived_from_run_id").
+    """
     if _get_langfuse_auth() is None:
         return {"error": "LANGFUSE_PUBLIC_KEY or LANGFUSE_SECRET_KEY is not configured."}
+
+    trace_id, input_run_id = _resolve_trace_id(trace_id)
+    trace_id_source = "derived_from_run_id" if input_run_id else "input"
 
     now = datetime.now(timezone.utc)
     from_iso = (now - timedelta(days=max(1, days))).isoformat().replace("+00:00", "Z")
@@ -240,7 +268,12 @@ def get_trace_spans(trace_id: str, days: int = 7) -> dict[str, Any]:
             }
         )
     except Exception as exc:
-        return {"trace_id": trace_id, "error": f"Failed to fetch trace spans: {exc}"}
+        return {
+            "trace_id": trace_id,
+            "run_id": input_run_id,
+            "trace_id_source": trace_id_source,
+            "error": f"Failed to fetch trace spans: {exc}",
+        }
 
     observations.sort(key=lambda obs: str(obs.get("startTime") or ""))
     spans = [
@@ -268,7 +301,8 @@ def get_trace_spans(trace_id: str, days: int = 7) -> dict[str, Any]:
     run_id = next((rid for rid in (_run_id_from_metadata(obs.get("metadata")) for obs in observations) if rid), None)
     return {
         "trace_id": trace_id,
-        "run_id": run_id,
+        "run_id": run_id or input_run_id,
+        "trace_id_source": trace_id_source,
         "span_count": len(spans),
         "spans": spans,
     }
