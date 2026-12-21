@@ -8,9 +8,11 @@ import pytest
 from src.mcp_server.ops_server import (
     TOOL_PERMISSIONS,
     _compact_io,
+    _trace_id_for_run,
     check_llm_providers,
     check_neon_health,
     fetch_failed_traces,
+    get_agent_llm_calls,
     get_agent_step_detail,
     get_observation_detail,
     get_recent_agent_runs,
@@ -29,6 +31,7 @@ def test_tool_permissions_classification():
     assert TOOL_PERMISSIONS["check_neon_health"] == "READ"
     assert TOOL_PERMISSIONS["get_recent_agent_runs"] == "READ"
     assert TOOL_PERMISSIONS["get_agent_step_detail"] == "READ"
+    assert TOOL_PERMISSIONS["get_agent_llm_calls"] == "READ"
     assert TOOL_PERMISSIONS["check_llm_providers"] == "READ"
     assert TOOL_PERMISSIONS["list_pickforme_files"] == "READ"
     assert TOOL_PERMISSIONS["search_pickforme_code"] == "READ"
@@ -156,6 +159,7 @@ def test_get_recent_agent_runs_query_and_chat_id_filters(monkeypatch: pytest.Mon
     runs = get_recent_agent_runs(limit=3, query="咖啡", chat_id=12345)
     assert len(runs) == 1
     assert runs[0]["run_id"] == "run-1"
+    assert runs[0]["langfuse_trace_id"] == _trace_id_for_run("run-1")
     assert runs[0]["steps"][0]["tool_output"] == {"ok": True}
     first_sql, first_params = recorded_queries[0]
     assert "user_query ILIKE %s" in first_sql
@@ -295,3 +299,136 @@ def test_read_pickforme_file_and_invalid_path(monkeypatch: pytest.MonkeyPatch):
     assert res["end_line"] == 4
     assert res["total_lines"] == 10
     assert "2: line 2" in res["content"]
+
+
+# --- Langfuse <-> Neon run_id linking (PickForMe trace id = sha256(run_id)[:16]) ---
+
+
+def test_trace_id_for_run_matches_pickforme_seeded_langfuse_id():
+    """與 PickForMe telemetry.trace_id_for_run / Langfuse.create_trace_id(seed=run_id) 相同 (固定值釘住演算法)。"""
+    assert _trace_id_for_run("abc") == "ba7816bf8f01cfea414140de5dae2223"
+    assert _trace_id_for_run(None) is None
+
+
+class _FakeConn:
+    def __init__(self, cursor: Any) -> None:
+        self._cursor = cursor
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def cursor(self):
+        return self._cursor
+
+
+class _FakeLLMCallsCursor:
+    def __init__(self, table_exists: bool = True) -> None:
+        self.table_exists = table_exists
+        self.queries: list[str] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def execute(self, sql: str, params: Any = None) -> None:
+        self.queries.append(sql)
+
+    def fetchone(self):
+        return (self.table_exists,)
+
+    def fetchall(self):
+        prompt = [{"role": "system", "content": "S" * 600}, {"role": "user", "content": "新宿 拉麵"}]
+        return [
+            (1, "gemini", prompt, "完整回覆" * 100, 900, 100, 1000, 800, "ok", None, None),
+            (2, "groq", [], None, None, None, None, 60000, "cancelled", "CancelledError", None),
+        ]
+
+
+def test_get_agent_llm_calls_lists_and_paginates_full_prompt(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@localhost/db?sslmode=require")
+    import psycopg
+
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **kw: _FakeConn(_FakeLLMCallsCursor()))
+
+    listing = get_agent_llm_calls("run-1")
+    assert listing["call_count"] == 2
+    assert listing["langfuse_trace_id"] == _trace_id_for_run("run-1")
+    assert "use detail tool" in listing["calls"][0]["prompt"][0]["content"]
+    assert listing["calls"][1]["status"] == "cancelled"
+
+    detail = get_agent_llm_calls("run-1", call_index=1, offset=0, max_chars=300)
+    assert detail["model"] == "gemini"
+    assert detail["prompt"]["has_more"] is True
+    assert detail["completion"]["total_chars"] == 400
+
+    missing = get_agent_llm_calls("run-1", call_index=9)
+    assert missing["error"] == "LLM call not found."
+
+
+def test_get_agent_llm_calls_reports_missing_table(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@localhost/db?sslmode=require")
+    import psycopg
+
+    cursor = _FakeLLMCallsCursor(table_exists=False)
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **kw: _FakeConn(cursor))
+    res = get_agent_llm_calls("run-1")
+    assert "init_db" in res["error"]
+    assert not any("FROM agent_llm_calls" in q for q in cursor.queries)
+
+
+def test_fetch_failed_traces_and_spans_expose_neon_run_id(monkeypatch: pytest.MonkeyPatch):
+    """PickForMe 以 trace_context 建立的 root 可能帶遠端 parent id：以名稱辨識 root，並從 metadata 取出 run_id。"""
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk")
+    captured: dict[str, Any] = {}
+    observations = [
+        {
+            "traceId": "t1",
+            "name": "search-places",
+            "parentObservationId": "root-obs",
+            "level": "ERROR",
+            "statusMessage": "ValueError: boom",
+            "input": {"keyword": "拉麵"},
+            "output": None,
+            "metadata": {},
+            "startTime": "2026-12-21T10:00:01Z",
+        },
+        {
+            "traceId": "t1",
+            "name": "handle-user-request",
+            "parentObservationId": "remote-parent",
+            "level": "ERROR",
+            "statusMessage": "ValueError: boom",
+            "input": {"message": "新宿 拉麵"},
+            "output": {"length": 20, "preview": "抱歉"},
+            "metadata": {"run_id": "run-1"},
+            "startTime": "2026-12-21T10:00:00Z",
+        },
+    ]
+
+    def fake_fetch(params: dict[str, Any]) -> list[dict[str, Any]]:
+        captured.update(params)
+        return observations
+
+    monkeypatch.setattr("src.mcp_server.ops_server._fetch_observations", fake_fetch)
+    traces = fetch_failed_traces(only_errors=True)
+    assert "metadata" in captured["fields"]
+    assert traces[0]["run_id"] == "run-1"
+    assert traces[0]["name"] == "handle-user-request"
+    assert "新宿 拉麵" in json.dumps(traces[0]["input_preview"], ensure_ascii=False)
+
+    spans = get_trace_spans("t1")
+    assert spans["run_id"] == "run-1"
+
+
+def test_eval_case_stores_run_id_and_derived_trace_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TRIAGE_EVAL_CASES_DIR", str(tmp_path))
+    res = save_eval_case(case_id="case-1", title="t", root_cause="r", run_id="run-1")
+    data = json.loads(Path(res["path"]).read_text(encoding="utf-8"))
+    assert data["run_id"] == "run-1"
+    assert data["trace_id"] == _trace_id_for_run("run-1")
