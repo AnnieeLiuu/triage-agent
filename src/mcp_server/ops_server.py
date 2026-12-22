@@ -1,4 +1,10 @@
-"""FastMCP server providing read-only observability tools and gated eval-case capture."""
+"""FastMCP server providing read-only observability tools and gated eval-case capture.
+
+Every tool returns a JSON object (or list) that the triage model reads directly, so:
+- Errors use one shape (`_tool_error`): `error` (what happened), `error_type`, `retryable` and `next_step`.
+- Empty results say so (`no_results: true` + `message` + `next_step`) instead of returning a bare `[]`.
+- Silently clamped arguments or cut-off results are reported in `notes`.
+"""
 
 from __future__ import annotations
 
@@ -12,12 +18,13 @@ import uuid
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 load_dotenv()
 
@@ -42,6 +49,199 @@ TOOL_PERMISSIONS: dict[str, str] = {
 
 
 PICKFORME_ROOT_TRACE_NAME = "handle-user-request"
+TRACE_SPANS_LIMIT = 50
+DETAIL_MAX = 300
+
+LANGFUSE = "Langfuse"
+NEON = "Neon Postgres"
+GITHUB = "GitHub"
+
+
+# ---------------------------------------------------------------------------
+# Shared result helpers: errors, empty results, clamped arguments
+# ---------------------------------------------------------------------------
+
+
+def _tool_error(error_type: str, message: str, *, retryable: bool, next_step: str, **context: Any) -> dict[str, Any]:
+    """Uniform error payload: what happened, whether retrying can help, and what the model should do next."""
+    return {"error": message, "error_type": error_type, "retryable": retryable, "next_step": next_step, **context}
+
+
+def _config_error(missing: str, **context: Any) -> dict[str, Any]:
+    """A required environment variable is missing: retrying cannot help, only the operator can fix it."""
+    return _tool_error(
+        "config",
+        f"{missing} is not configured in the triage-agent environment.",
+        retryable=False,
+        next_step=f"Do not retry. Tell the user to set {missing} (.env locally, Cloud Run env vars in production).",
+        **context,
+    )
+
+
+def _no_results(message: str, next_step: str, **context: Any) -> dict[str, Any]:
+    """The call worked but found nothing; say so, so the model can tell 'no data' from 'wrong query'."""
+    return {"no_results": True, "message": message, "next_step": next_step, **context}
+
+
+def _exception_error(
+    exc: BaseException,
+    service: str,
+    *,
+    not_found_next_step: str | None = None,
+    bad_argument_next_step: str | None = None,
+    connection_next_step: str | None = None,
+    **context: Any,
+) -> dict[str, Any]:
+    """Classify an exception from httpx or psycopg into a `_tool_error` with a retry decision and a next step."""
+    detail = f"{type(exc).__name__}: {exc}"[:DETAIL_MAX]
+
+    if isinstance(exc, httpx.TimeoutException):
+        return _tool_error(
+            "timeout",
+            f"{service} did not respond in time.",
+            retryable=True,
+            next_step=f"Retry once. If it times out again, report {service} as slow or unreachable.",
+            detail=detail,
+            **context,
+        )
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if status == 403 and exc.response.headers.get("x-ratelimit-remaining") == "0":
+            return _tool_error(
+                "rate_limited",
+                f"{service} API rate limit reached (HTTP 403).",
+                retryable=False,
+                next_step="Do not retry now; continue with other tools. Setting GITHUB_TOKEN raises the GitHub limit.",
+                detail=detail,
+                **context,
+            )
+        if status in (401, 403):
+            return _tool_error(
+                "auth",
+                f"{service} rejected the credentials (HTTP {status}).",
+                retryable=False,
+                next_step=f"Do not retry. Tell the user to check the {service} credentials in the triage-agent environment.",
+                detail=detail,
+                **context,
+            )
+        if status == 404:
+            return _tool_error(
+                "not_found",
+                f"{service} has no such resource (HTTP 404).",
+                retryable=False,
+                next_step=not_found_next_step or "Do not retry with the same arguments; check the id or path.",
+                detail=detail,
+                **context,
+            )
+        if status == 429:
+            return _tool_error(
+                "rate_limited",
+                f"{service} is rate limiting requests (HTTP 429).",
+                retryable=True,
+                next_step="Wait a few seconds and retry once; if still limited, report it and continue with other tools.",
+                detail=detail,
+                **context,
+            )
+        if status >= 500:
+            return _tool_error(
+                "upstream_error",
+                f"{service} returned a server error (HTTP {status}).",
+                retryable=True,
+                next_step=f"Retry once. If it fails again, report that {service} is having problems.",
+                detail=detail,
+                **context,
+            )
+        return _tool_error(
+            "bad_argument",
+            f"{service} rejected the request (HTTP {status}).",
+            retryable=False,
+            next_step=bad_argument_next_step
+            or "Do not retry with the same arguments; fix them according to the tool's parameter descriptions.",
+            detail=detail,
+            **context,
+        )
+    if isinstance(exc, httpx.TransportError):
+        return _tool_error(
+            "network",
+            f"Could not reach {service}.",
+            retryable=True,
+            next_step=f"Retry once. If it fails again, report that {service} is unreachable from the triage agent.",
+            detail=detail,
+            **context,
+        )
+
+    # psycopg errors, matched by class name so this module does not import psycopg at load time.
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    if names & {"UndefinedTable", "UndefinedColumn"}:
+        return _tool_error(
+            "schema",
+            f"{service} is missing a table or column this tool needs.",
+            retryable=False,
+            next_step="Do not retry. Tell the user to run PickForMe `python -m src.db.init_db` to create the schema.",
+            detail=detail,
+            **context,
+        )
+    if "DataError" in names:
+        return _tool_error(
+            "bad_argument",
+            f"{service} rejected an argument value.",
+            retryable=False,
+            next_step=bad_argument_next_step
+            or "Do not retry with the same arguments; check the value formats (run_id must be a hyphenated UUID).",
+            detail=detail,
+            **context,
+        )
+    if "OperationalError" in names:
+        return _tool_error(
+            "connection",
+            f"Could not connect to or query {service}.",
+            retryable=True,
+            next_step=connection_next_step
+            or "Retry once (Neon may be waking up from idle). If it fails again, call check_neon_health and report the result.",
+            detail=detail,
+            **context,
+        )
+    return _tool_error(
+        "unexpected",
+        f"{service} call failed unexpectedly.",
+        retryable=False,
+        next_step="Do not retry with the same arguments. Report the detail to the user.",
+        detail=detail,
+        **context,
+    )
+
+
+def _clamp(value: int, low: int, high: int, name: str, notes: list[str]) -> int:
+    """Clamp an integer argument and record a note when the requested value was changed."""
+    clamped = max(low, min(value, high))
+    if clamped != value:
+        notes.append(f"{name}={value} was changed to {clamped} (allowed range {low}-{high}).")
+    return clamped
+
+
+def _with_notes(payload: dict[str, Any], notes: list[str]) -> dict[str, Any]:
+    if notes:
+        payload["notes"] = notes
+    return payload
+
+
+def _looks_like_trace_id(value: str | None) -> bool:
+    return bool(value) and re.fullmatch(r"[0-9a-fA-F]{32}", str(value).strip()) is not None
+
+
+def _trace_id_passed_as_run_id(run_id: str, **context: Any) -> dict[str, Any]:
+    return _tool_error(
+        "bad_argument",
+        f"'{run_id}' looks like a Langfuse trace id (32 hex chars), not a Neon run_id.",
+        retryable=False,
+        next_step="Pass the hyphenated UUID run_id instead: get it from get_trace_spans(trace_id) -> run_id.",
+        **context,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Id helpers
+# ---------------------------------------------------------------------------
 
 
 def _trace_id_for_run(run_id: Any) -> str | None:
@@ -85,6 +285,23 @@ def _run_id_from_metadata(metadata: Any) -> str | None:
         if value:
             return str(value)
     return None
+
+
+def _duration_ms(start: Any, end: Any) -> float | None:
+    """Milliseconds between two ISO timestamps, or None if either is missing or unparsable."""
+    if not start or not end:
+        return None
+    try:
+        start_dt = datetime.fromisoformat(str(start).replace("Z", "+00:00"))
+        end_dt = datetime.fromisoformat(str(end).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return round((end_dt - start_dt).total_seconds() * 1000, 1)
+
+
+# ---------------------------------------------------------------------------
+# Payload shaping helpers
+# ---------------------------------------------------------------------------
 
 
 def _get_langfuse_auth() -> tuple[str, str, str] | None:
@@ -167,21 +384,51 @@ def _fetch_observations(params: dict[str, Any]) -> list[dict[str, Any]]:
     return list(payload.get("data", []))
 
 
+# ---------------------------------------------------------------------------
+# Langfuse tools
+# ---------------------------------------------------------------------------
+
+
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def fetch_failed_traces(limit: int = 10, days: int = 7, only_errors: bool = False) -> list[dict[str, Any]]:
-    """Fetch recent Langfuse traces (with user input preview) or filter server-side for ERROR level."""
+def fetch_failed_traces(
+    limit: Annotated[int, Field(description="Max traces to return, 1-50. Default 10.")] = 10,
+    days: Annotated[int, Field(description="Look-back window in days from now, at least 1. Default 7.")] = 7,
+    only_errors: Annotated[
+        bool,
+        Field(
+            description="True (default): only traces that have an ERROR-level observation. "
+            "False: all recent traces, failed or not."
+        ),
+    ] = True,
+) -> dict[str, Any]:
+    """List recent PickForMe requests from Langfuse, failed ones by default, one row per trace (newest data first).
+
+    Use when: finding which request failed or was slow, or getting a trace_id / run_id to dig into.
+    Don't use for: the steps of one known request (use get_trace_spans, or get_recent_agent_runs with run_id),
+    or full LLM prompts (Langfuse keeps summaries only; use get_agent_llm_calls).
+
+    Returns: {"traces": [...], "count", "only_errors", "days", "scanned_observations"}. Each trace has
+    trace_id, run_id (Neon agent_runs.run_id, may be null), name, level, status_message,
+    start_time (UTC ISO 8601), input_preview / output_preview (cut at 300 chars), observation_count, has_error.
+    Nothing found: {"no_results": true, "message", "next_step"}. Errors: {"error", "error_type", "retryable", "next_step"}.
+    """
     if _get_langfuse_auth() is None:
-        return [{"error": "LANGFUSE_PUBLIC_KEY or LANGFUSE_SECRET_KEY is not configured."}]
+        return _config_error("LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY")
+
+    notes: list[str] = []
+    safe_limit = _clamp(limit, 1, 50, "limit", notes)
+    safe_days = _clamp(days, 1, 365, "days", notes)
 
     now = datetime.now(timezone.utc)
-    from_iso = (now - timedelta(days=max(1, days))).isoformat().replace("+00:00", "Z")
+    from_iso = (now - timedelta(days=safe_days)).isoformat().replace("+00:00", "Z")
     to_iso = now.isoformat().replace("+00:00", "Z")
 
+    observation_limit = max(1, min(safe_limit * 5, 100))
     params: dict[str, Any] = {
         "fields": "core,basic,io,metadata",
         "fromStartTime": from_iso,
         "toStartTime": to_iso,
-        "limit": max(1, min(limit * 5, 100)),
+        "limit": observation_limit,
     }
     if only_errors:
         params["level"] = "ERROR"
@@ -189,7 +436,7 @@ def fetch_failed_traces(limit: int = 10, days: int = 7, only_errors: bool = Fals
     try:
         observations = _fetch_observations(params)
     except Exception as exc:
-        return [{"error": f"Failed to fetch Langfuse observations: {exc}"}]
+        return _exception_error(exc, LANGFUSE)
 
     grouped: dict[str, dict[str, Any]] = {}
     for obs in observations:
@@ -235,26 +482,74 @@ def fetch_failed_traces(limit: int = 10, days: int = 7, only_errors: bool = Fals
     traces = list(grouped.values())
     if only_errors:
         traces = [t for t in traces if t["has_error"]]
-    return traces[: max(1, min(limit, 50))]
+    traces = traces[:safe_limit]
+
+    if len(observations) >= observation_limit:
+        notes.append(
+            f"Only the newest {observation_limit} observations were scanned, so older traces in the window "
+            "may be missing and observation_count may be partial."
+        )
+
+    if not traces:
+        return _with_notes(
+            _no_results(
+                f"No {'failed ' if only_errors else ''}traces in Langfuse in the last {safe_days} days.",
+                "Increase days, or set only_errors=False to list all recent traces. "
+                "If you expected a specific request, look it up in Neon with get_recent_agent_runs.",
+                only_errors=only_errors,
+                days=safe_days,
+            ),
+            notes,
+        )
+
+    return _with_notes(
+        {
+            "traces": traces,
+            "count": len(traces),
+            "only_errors": only_errors,
+            "days": safe_days,
+            "scanned_observations": len(observations),
+        },
+        notes,
+    )
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def get_trace_spans(trace_id: str, days: int = 7) -> dict[str, Any]:
-    """Fetch detailed spans/observations for a PickForMe request from Langfuse.
+def get_trace_spans(
+    trace_id: Annotated[
+        str,
+        Field(
+            description="Either a Langfuse trace id (32 hex chars, e.g. '07ca46f515dae70be7a0fc4b1d32b11c') "
+            "or a PickForMe Neon run_id (hyphenated UUID, e.g. '85c50892-b445-4b7f-8b6b-3b2a3a2b22e0'), "
+            "which is converted to its trace id first."
+        ),
+    ],
+    days: Annotated[int, Field(description="Look-back window in days from now, at least 1. Default 7.")] = 7,
+) -> dict[str, Any]:
+    """Fetch the spans (observations) of one PickForMe request from Langfuse, ordered by start time.
 
-    `trace_id` accepts either ID form:
-    - Langfuse trace id (32 hex chars, no hyphens): lowercased, then queried; other custom ids are queried as-is.
-    - PickForMe Neon run_id (hyphenated UUID): converted to its trace id (sha256(run_id)[:16] hex) first.
-    The result reports `trace_id`, `run_id` and `trace_id_source` ("input" or "derived_from_run_id").
+    Use when: you know which request to inspect and need its step order, timings, levels, errors and token usage.
+    Don't use for: finding which request failed (use fetch_failed_traces), full step input/output
+    (use get_agent_step_detail) or full LLM prompts (use get_agent_llm_calls); span input/output here is compacted.
+
+    Returns: trace_id, run_id, trace_id_source ("input" or "derived_from_run_id"), span_count and spans[].
+    Each span: id (use with get_observation_detail), parent_observation_id, name, type, level, status_message,
+    start_time / end_time (UTC ISO 8601), duration_ms (computed from start/end), latency (raw Langfuse value),
+    input / output (strings cut at 240 chars, lists at 20 items), usage (input/output/total tokens).
+    At most 50 spans are returned; possibly_truncated=true means there may be more.
+    No spans: no_results=true with a next_step. Errors: {"error", "error_type", "retryable", "next_step"}.
     """
     if _get_langfuse_auth() is None:
-        return {"error": "LANGFUSE_PUBLIC_KEY or LANGFUSE_SECRET_KEY is not configured."}
+        return _config_error("LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY")
 
+    notes: list[str] = []
+    safe_days = _clamp(days, 1, 365, "days", notes)
     trace_id, input_run_id = _resolve_trace_id(trace_id)
     trace_id_source = "derived_from_run_id" if input_run_id else "input"
+    ids = {"trace_id": trace_id, "run_id": input_run_id, "trace_id_source": trace_id_source}
 
     now = datetime.now(timezone.utc)
-    from_iso = (now - timedelta(days=max(1, days))).isoformat().replace("+00:00", "Z")
+    from_iso = (now - timedelta(days=safe_days)).isoformat().replace("+00:00", "Z")
     to_iso = now.isoformat().replace("+00:00", "Z")
 
     try:
@@ -264,16 +559,11 @@ def get_trace_spans(trace_id: str, days: int = 7) -> dict[str, Any]:
                 "traceId": trace_id,
                 "fromStartTime": from_iso,
                 "toStartTime": to_iso,
-                "limit": 50,
+                "limit": TRACE_SPANS_LIMIT,
             }
         )
     except Exception as exc:
-        return {
-            "trace_id": trace_id,
-            "run_id": input_run_id,
-            "trace_id_source": trace_id_source,
-            "error": f"Failed to fetch trace spans: {exc}",
-        }
+        return _exception_error(exc, LANGFUSE, **ids)
 
     observations.sort(key=lambda obs: str(obs.get("startTime") or ""))
     spans = [
@@ -285,6 +575,7 @@ def get_trace_spans(trace_id: str, days: int = 7) -> dict[str, Any]:
             "level": obs.get("level"),
             "status_message": obs.get("statusMessage"),
             "latency": obs.get("latency"),
+            "duration_ms": _duration_ms(obs.get("startTime"), obs.get("endTime")),
             "start_time": obs.get("startTime"),
             "end_time": obs.get("endTime"),
             "input": _compact_io(obs.get("input")),
@@ -299,22 +590,56 @@ def get_trace_spans(trace_id: str, days: int = 7) -> dict[str, Any]:
         for obs in observations
     ]
     run_id = next((rid for rid in (_run_id_from_metadata(obs.get("metadata")) for obs in observations) if rid), None)
-    return {
-        "trace_id": trace_id,
+    result: dict[str, Any] = {
+        **ids,
         "run_id": run_id or input_run_id,
-        "trace_id_source": trace_id_source,
         "span_count": len(spans),
         "spans": spans,
     }
 
+    if not spans:
+        result.update(
+            _no_results(
+                f"Langfuse has no spans for trace {trace_id} in the last {safe_days} days.",
+                "Check the id (32-hex trace id or hyphenated Neon run_id). If the request is older, increase days. "
+                "A request from the last minute may not be ingested yet: retry once after about 30 seconds. "
+                "Neon may still have the run: try get_recent_agent_runs.",
+            )
+        )
+    elif len(spans) >= TRACE_SPANS_LIMIT:
+        result["possibly_truncated"] = True
+        notes.append(
+            f"Langfuse returned the maximum of {TRACE_SPANS_LIMIT} spans; later spans may be missing. "
+            "Use get_recent_agent_runs(run_id=...) for the full step list from Neon."
+        )
+    return _with_notes(result, notes)
+
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def get_observation_detail(observation_id: str, offset: int = 0, max_chars: int = 8000) -> dict[str, Any]:
-    """Fetch full un-truncated input/output for a single Langfuse observation_id (supports offset pagination)."""
+def get_observation_detail(
+    observation_id: Annotated[
+        str, Field(description="A span id from get_trace_spans spans[].id. Not a trace id and not a run_id.")
+    ],
+    offset: Annotated[int, Field(description="Character offset to start reading from, 0 or more. Default 0.")] = 0,
+    max_chars: Annotated[int, Field(description="Characters to return per field, 200-20000. Default 8000.")] = 8000,
+) -> dict[str, Any]:
+    """Fetch the full input/output of one Langfuse observation (span), in pages.
+
+    Use when: a span from get_trace_spans shows "[truncated" and you need the rest of what Langfuse stored.
+    Don't use for: full PickForMe LLM prompts or completions (Langfuse keeps summaries only; use get_agent_llm_calls),
+    or full step input/output (use get_agent_step_detail).
+
+    Returns: id, trace_id, name, type, level, status_message, and input / output, each as
+    {content, offset, returned_chars, total_chars, has_more}. If has_more is true, call again with
+    offset = offset + returned_chars. Errors: {"error", "error_type", "retryable", "next_step"}.
+    """
     auth_info = _get_langfuse_auth()
     if auth_info is None:
-        return {"error": "LANGFUSE_PUBLIC_KEY or LANGFUSE_SECRET_KEY is not configured."}
+        return _config_error("LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY", observation_id=observation_id)
     public_key, secret_key, host = auth_info
+    notes: list[str] = []
+    safe_offset = _clamp(offset, 0, 10**9, "offset", notes)
+    safe_max = _clamp(max_chars, 200, 20000, "max_chars", notes)
     try:
         resp = httpx.get(
             f"{host}/api/public/observations/{observation_id}",
@@ -324,26 +649,48 @@ def get_observation_detail(observation_id: str, offset: int = 0, max_chars: int 
         resp.raise_for_status()
         obs = resp.json()
     except Exception as exc:
-        return {"observation_id": observation_id, "error": f"Failed to fetch observation detail: {exc}"}
+        return _exception_error(
+            exc,
+            LANGFUSE,
+            not_found_next_step="Do not retry with this id. Take an observation id from get_trace_spans spans[].id "
+            "(trace ids and run_ids do not work here).",
+            observation_id=observation_id,
+        )
 
-    return {
-        "id": obs.get("id"),
-        "trace_id": obs.get("traceId"),
-        "name": obs.get("name"),
-        "type": obs.get("type"),
-        "level": obs.get("level"),
-        "status_message": obs.get("statusMessage"),
-        "input": _paginate_text(obs.get("input"), offset=offset, max_chars=max_chars),
-        "output": _paginate_text(obs.get("output"), offset=offset, max_chars=max_chars),
-    }
+    return _with_notes(
+        {
+            "id": obs.get("id"),
+            "trace_id": obs.get("traceId"),
+            "name": obs.get("name"),
+            "type": obs.get("type"),
+            "level": obs.get("level"),
+            "status_message": obs.get("statusMessage"),
+            "input": _paginate_text(obs.get("input"), offset=safe_offset, max_chars=safe_max),
+            "output": _paginate_text(obs.get("output"), offset=safe_offset, max_chars=safe_max),
+        },
+        notes,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Neon tools
+# ---------------------------------------------------------------------------
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def check_neon_health() -> dict[str, Any]:
-    """Check Neon Serverless Postgres connectivity and SSL configuration (read-only SELECT 1)."""
+    """Check that the Neon Postgres database is reachable and TLS is configured, by running a read-only SELECT 1.
+
+    Use when: PickForMe shows database errors (OperationalError, timeouts, SSL errors), or a Neon tool
+    returned error_type "connection".
+    Don't use for: reading PickForMe data (use get_recent_agent_runs and the other Neon tools).
+
+    Returns: ok (bool), latency_ms (milliseconds for connect + query), ssl_configured
+    (DATABASE_URL contains sslmode=require), error (null when ok). On failure also error_type, retryable, next_step.
+    """
     dsn = os.getenv("DATABASE_URL", "").strip()
     if not dsn:
-        return {"ok": False, "ssl_configured": False, "error": "DATABASE_URL is not configured."}
+        return {"ok": False, "ssl_configured": False, **_config_error("DATABASE_URL")}
 
     ssl_configured = "sslmode=require" in dsn
     start = time.perf_counter()
@@ -355,25 +702,63 @@ def check_neon_health() -> dict[str, Any]:
                 cur.execute("SELECT 1")
                 cur.fetchone()
         latency_ms = round((time.perf_counter() - start) * 1000, 2)
-        return {"ok": True, "latency_ms": latency_ms, "ssl_configured": ssl_configured, "error": None}
+        result: dict[str, Any] = {"ok": True, "latency_ms": latency_ms, "ssl_configured": ssl_configured, "error": None}
     except Exception as exc:
         latency_ms = round((time.perf_counter() - start) * 1000, 2)
-        return {"ok": False, "latency_ms": latency_ms, "ssl_configured": ssl_configured, "error": str(exc)}
+        result = {
+            "ok": False,
+            "latency_ms": latency_ms,
+            "ssl_configured": ssl_configured,
+            **_exception_error(
+                exc,
+                NEON,
+                connection_next_step="Retry once after a few seconds (Neon may be waking up from idle). "
+                "If it fails again, report the detail and the ssl_configured value to the user.",
+            ),
+        }
+    if not ssl_configured:
+        result["ssl_note"] = "DATABASE_URL has no sslmode=require; Neon requires TLS connections."
+    return result
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def get_recent_agent_runs(
-    limit: int = 5,
-    run_id: str | None = None,
-    query: str | None = None,
-    chat_id: int | None = None,
-) -> list[dict[str, Any]]:
-    """Query recent PickForMe agent_runs and compacted agent_steps from Neon Postgres (read-only)."""
+    limit: Annotated[int, Field(description="Max runs to return, 1-20. Default 5. Ignored when run_id is given.")] = 5,
+    run_id: Annotated[
+        str | None,
+        Field(
+            description="Neon run id (hyphenated UUID, e.g. '85c50892-b445-4b7f-8b6b-3b2a3a2b22e0'). "
+            "If given, query and chat_id are ignored. A 32-hex Langfuse trace id does not work here."
+        ),
+    ] = None,
+    query: Annotated[
+        str | None,
+        Field(description="Case-insensitive substring of the user's message (user_query), e.g. '拉麵'."),
+    ] = None,
+    chat_id: Annotated[int | None, Field(description="Telegram chat id (integer) to filter by.")] = None,
+) -> dict[str, Any]:
+    """Look up PickForMe agent runs in Neon (read-only), newest first, each with its steps compacted.
+
+    Use when: you need what happened in a request (each step's tool, input, output, latency and error),
+    or need to find a run_id by message text or chat.
+    Don't use for: full step text (use get_agent_step_detail) or full LLM prompts (use get_agent_llm_calls).
+
+    Returns: {"runs": [...], "count"}. Each run: run_id, langfuse_trace_id (pass to get_trace_spans), chat_id,
+    user_query, model_used, total_tokens, latency_ms (milliseconds), status, created_at (UTC ISO 8601), steps[].
+    Each step: step_number, action_type, tool_name, tool_input, tool_output (strings cut at 240 chars,
+    lists at 20 items; "[truncated" means call get_agent_step_detail), latency_ms, error_message, created_at.
+    Nothing found: {"no_results": true, "message", "next_step"}. Errors: {"error", "error_type", "retryable", "next_step"}.
+    """
     dsn = os.getenv("DATABASE_URL", "").strip()
     if not dsn:
-        return [{"error": "DATABASE_URL is not configured."}]
+        return _config_error("DATABASE_URL")
+    if run_id and _looks_like_trace_id(run_id):
+        return _trace_id_passed_as_run_id(run_id)
 
-    safe_limit = max(1, min(limit, 20))
+    notes: list[str] = []
+    safe_limit = _clamp(limit, 1, 20, "limit", notes)
+    if run_id and (query or chat_id is not None):
+        notes.append("query and chat_id were ignored because run_id was given.")
     try:
         import psycopg
 
@@ -410,23 +795,45 @@ def get_recent_agent_runs(
                         tuple(params),
                     )
                 run_rows = cur.fetchall()
-                if not run_rows:
-                    return []
-
-                run_ids = [row[0] for row in run_rows]
-                cur.execute(
-                    """
-                    SELECT run_id, step_number, action_type, tool_name, tool_input, tool_output,
-                           latency_ms, error_message, created_at
-                    FROM agent_steps
-                    WHERE run_id = ANY(%s)
-                    ORDER BY step_number ASC, created_at ASC
-                    """,
-                    (run_ids,),
-                )
-                step_rows = cur.fetchall()
+                step_rows: list[Any] = []
+                if run_rows:
+                    run_ids = [row[0] for row in run_rows]
+                    cur.execute(
+                        """
+                        SELECT run_id, step_number, action_type, tool_name, tool_input, tool_output,
+                               latency_ms, error_message, created_at
+                        FROM agent_steps
+                        WHERE run_id = ANY(%s)
+                        ORDER BY step_number ASC, created_at ASC
+                        """,
+                        (run_ids,),
+                    )
+                    step_rows = cur.fetchall()
     except Exception as exc:
-        return [{"error": f"Failed to query agent_runs: {exc}"}]
+        return _exception_error(
+            exc,
+            NEON,
+            bad_argument_next_step="Do not retry with the same arguments. run_id must be a hyphenated UUID "
+            "such as '85c50892-b445-4b7f-8b6b-3b2a3a2b22e0'; chat_id must be an integer.",
+        )
+
+    if not run_rows:
+        if run_id:
+            return _with_notes(
+                _no_results(
+                    f"No run with run_id {run_id} in Neon agent_runs.",
+                    "Check that this is a Neon run_id (from fetch_failed_traces or get_trace_spans -> run_id). "
+                    "Or search by message text with query instead.",
+                ),
+                notes,
+            )
+        return _with_notes(
+            _no_results(
+                "No agent runs match these filters.",
+                "Loosen the filters: use a shorter query text, drop chat_id, or call with no filters to see the latest runs.",
+            ),
+            notes,
+        )
 
     steps_by_run: dict[str, list[dict[str, Any]]] = {}
     for s_row in step_rows:
@@ -444,10 +851,10 @@ def get_recent_agent_runs(
             }
         )
 
-    results: list[dict[str, Any]] = []
+    runs: list[dict[str, Any]] = []
     for r_row in run_rows:
         rid = str(r_row[0])
-        results.append(
+        runs.append(
             {
                 "run_id": rid,
                 "langfuse_trace_id": _trace_id_for_run(rid),
@@ -461,21 +868,36 @@ def get_recent_agent_runs(
                 "steps": steps_by_run.get(rid, []),
             }
         )
-    return results
+    return _with_notes({"runs": runs, "count": len(runs)}, notes)
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def get_agent_step_detail(
-    run_id: str,
-    step_number: int,
-    offset: int = 0,
-    max_chars: int = 8000,
+    run_id: Annotated[str, Field(description="Neon run id (hyphenated UUID) from get_recent_agent_runs.")],
+    step_number: Annotated[int, Field(description="The step's step_number as listed by get_recent_agent_runs.")],
+    offset: Annotated[int, Field(description="Character offset to start reading from, 0 or more. Default 0.")] = 0,
+    max_chars: Annotated[int, Field(description="Characters to return per field, 200-20000. Default 8000.")] = 8000,
 ) -> dict[str, Any]:
-    """Fetch full un-truncated tool_input and tool_output for a specific (run_id, step_number) from Neon."""
+    """Fetch the full, untruncated tool_input and tool_output of one step of a PickForMe run from Neon, in pages.
+
+    Use when: a step from get_recent_agent_runs shows "[truncated" and you need the full data
+    (e.g. every store, every review).
+    Don't use for: listing steps (use get_recent_agent_runs) or LLM prompts (use get_agent_llm_calls).
+
+    Returns: run_id, langfuse_trace_id, step_number, action_type, tool_name, tool_input / tool_output
+    (each {content, offset, returned_chars, total_chars, has_more}; if has_more, call again with
+    offset = offset + returned_chars), latency_ms (milliseconds), error_message, created_at (UTC ISO 8601).
+    Errors: {"error", "error_type", "retryable", "next_step"}.
+    """
     dsn = os.getenv("DATABASE_URL", "").strip()
     if not dsn:
-        return {"error": "DATABASE_URL is not configured."}
+        return _config_error("DATABASE_URL", run_id=run_id, step_number=step_number)
+    if _looks_like_trace_id(run_id):
+        return _trace_id_passed_as_run_id(run_id, step_number=step_number)
 
+    notes: list[str] = []
+    safe_offset = _clamp(offset, 0, 10**9, "offset", notes)
+    safe_max = _clamp(max_chars, 200, 20000, "max_chars", notes)
     try:
         import psycopg
 
@@ -493,41 +915,68 @@ def get_agent_step_detail(
                 )
                 row = cur.fetchone()
     except Exception as exc:
-        return {"run_id": run_id, "step_number": step_number, "error": f"Failed to query agent_step: {exc}"}
+        return _exception_error(exc, NEON, run_id=run_id, step_number=step_number)
 
     if row is None:
-        return {"run_id": run_id, "step_number": step_number, "error": "Step not found."}
+        return _tool_error(
+            "not_found",
+            f"No step {step_number} for run {run_id} in Neon agent_steps.",
+            retryable=False,
+            next_step="Do not retry with the same arguments. Call get_recent_agent_runs(run_id=...) "
+            "to see which step_number values exist.",
+            run_id=run_id,
+            step_number=step_number,
+        )
 
-    return {
-        "run_id": run_id,
-        "langfuse_trace_id": _trace_id_for_run(run_id),
-        "step_number": step_number,
-        "action_type": row[0],
-        "tool_name": row[1],
-        "tool_input": _paginate_text(row[2], offset=offset, max_chars=max_chars),
-        "tool_output": _paginate_text(row[3], offset=offset, max_chars=max_chars),
-        "latency_ms": row[4],
-        "error_message": row[5],
-        "created_at": row[6].isoformat() if row[6] else None,
-    }
+    return _with_notes(
+        {
+            "run_id": run_id,
+            "langfuse_trace_id": _trace_id_for_run(run_id),
+            "step_number": step_number,
+            "action_type": row[0],
+            "tool_name": row[1],
+            "tool_input": _paginate_text(row[2], offset=safe_offset, max_chars=safe_max),
+            "tool_output": _paginate_text(row[3], offset=safe_offset, max_chars=safe_max),
+            "latency_ms": row[4],
+            "error_message": row[5],
+            "created_at": row[6].isoformat() if row[6] else None,
+        },
+        notes,
+    )
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def get_agent_llm_calls(
-    run_id: str,
-    call_index: int | None = None,
-    offset: int = 0,
-    max_chars: int = 8000,
+    run_id: Annotated[str, Field(description="Neon run id (hyphenated UUID) from get_recent_agent_runs or get_trace_spans.")],
+    call_index: Annotated[
+        int | None,
+        Field(description="Leave empty to list all LLM calls of the run; set to a call_index from that list to read one call in full."),
+    ] = None,
+    offset: Annotated[int, Field(description="With call_index: character offset to start reading from. Default 0.")] = 0,
+    max_chars: Annotated[int, Field(description="With call_index: characters per field, 200-20000. Default 8000.")] = 8000,
 ) -> dict[str, Any]:
-    """Fetch PickForMe full LLM prompts/completions for a run from Neon agent_llm_calls (Langfuse keeps summaries only).
+    """Fetch the full LLM prompts and completions of a PickForMe run from Neon agent_llm_calls.
 
-    Without call_index: list every call of the run with compacted prompt/completion.
-    With call_index: return that call's full prompt and completion (supports offset pagination).
+    Use when: you need what the LLM actually received or answered (Langfuse keeps summaries only, so this is
+    the only place with full prompts).
+    Don't use for: tool step input/output (use get_agent_step_detail) or timings across the request (use get_trace_spans).
+
+    Returns without call_index: run_id, langfuse_trace_id, call_count, calls[] (call_index, model, prompt and
+    completion compacted, prompt_tokens, completion_tokens, total_tokens, latency_ms in milliseconds, status,
+    error_message, created_at UTC ISO 8601).
+    Returns with call_index: the same fields for that call, with prompt / completion as
+    {content, offset, returned_chars, total_chars, has_more}; if has_more, call again with offset = offset + returned_chars.
+    No calls stored: no_results=true with a next_step. Errors: {"error", "error_type", "retryable", "next_step"}.
     """
     dsn = os.getenv("DATABASE_URL", "").strip()
     if not dsn:
-        return {"error": "DATABASE_URL is not configured."}
+        return _config_error("DATABASE_URL", run_id=run_id)
+    if _looks_like_trace_id(run_id):
+        return _trace_id_passed_as_run_id(run_id)
 
+    notes: list[str] = []
+    safe_offset = _clamp(offset, 0, 10**9, "offset", notes)
+    safe_max = _clamp(max_chars, 200, 20000, "max_chars", notes)
     try:
         import psycopg
 
@@ -536,10 +985,14 @@ def get_agent_llm_calls(
                 cur.execute("SELECT to_regclass('public.agent_llm_calls') IS NOT NULL")
                 exists_row = cur.fetchone()
                 if not exists_row or not exists_row[0]:
-                    return {
-                        "run_id": run_id,
-                        "error": "agent_llm_calls table not found; run PickForMe `python -m src.db.init_db` first.",
-                    }
+                    return _tool_error(
+                        "schema",
+                        "agent_llm_calls table not found in Neon; run PickForMe `python -m src.db.init_db` first.",
+                        retryable=False,
+                        next_step="Do not retry. Tell the user to run PickForMe `python -m src.db.init_db`; "
+                        "meanwhile use get_trace_spans for the Langfuse summary of the LLM calls.",
+                        run_id=run_id,
+                    )
                 cur.execute(
                     """
                     SELECT call_index, model, prompt, completion, prompt_tokens, completion_tokens,
@@ -552,7 +1005,7 @@ def get_agent_llm_calls(
                 )
                 rows = cur.fetchall()
     except Exception as exc:
-        return {"run_id": run_id, "error": f"Failed to query agent_llm_calls: {exc}"}
+        return _exception_error(exc, NEON, run_id=run_id)
 
     def _meta(row: Any) -> dict[str, Any]:
         return {
@@ -568,46 +1021,134 @@ def get_agent_llm_calls(
         }
 
     base = {"run_id": run_id, "langfuse_trace_id": _trace_id_for_run(run_id)}
+    if not rows:
+        return _with_notes(
+            {
+                **base,
+                "call_count": 0,
+                "calls": [],
+                **_no_results(
+                    f"No LLM calls stored for run {run_id}.",
+                    "Runs recorded before PickForMe started writing agent_llm_calls have no rows; use get_trace_spans "
+                    "for the Langfuse summary instead. Also confirm the run_id exists with get_recent_agent_runs.",
+                ),
+            },
+            notes,
+        )
+
     if call_index is None:
-        return {
-            **base,
-            "call_count": len(rows),
-            "calls": [
-                {**_meta(row), "prompt": _compact_io(row[2]), "completion": _compact_io(row[3])} for row in rows
-            ],
-        }
+        return _with_notes(
+            {
+                **base,
+                "call_count": len(rows),
+                "calls": [
+                    {**_meta(row), "prompt": _compact_io(row[2]), "completion": _compact_io(row[3])} for row in rows
+                ],
+            },
+            notes,
+        )
 
     target = next((row for row in rows if row[0] == call_index), None)
     if target is None:
-        return {**base, "call_index": call_index, "error": "LLM call not found."}
-    return {
-        **base,
-        **_meta(target),
-        "prompt": _paginate_text(target[2], offset=offset, max_chars=max_chars),
-        "completion": _paginate_text(target[3], offset=offset, max_chars=max_chars),
+        available = [row[0] for row in rows]
+        return _tool_error(
+            "not_found",
+            f"Run {run_id} has no LLM call with call_index {call_index}.",
+            retryable=False,
+            next_step=f"Do not retry with the same call_index. Use one of: {available}.",
+            available_call_indexes=available,
+            **base,
+            call_index=call_index,
+        )
+    return _with_notes(
+        {
+            **base,
+            **_meta(target),
+            "prompt": _paginate_text(target[2], offset=safe_offset, max_chars=safe_max),
+            "completion": _paginate_text(target[3], offset=safe_offset, max_chars=safe_max),
+        },
+        notes,
+    )
+
+
+# ---------------------------------------------------------------------------
+# LLM provider check
+# ---------------------------------------------------------------------------
+
+
+def _probe_provider(url: str, headers: dict[str, str]) -> dict[str, Any]:
+    """GET a provider's metadata endpoint (spends no tokens). Never echoes keys: only status codes and error kinds."""
+    try:
+        resp = httpx.get(url, headers=headers, timeout=3.0)
+    except httpx.TimeoutException:
+        return {"reachable": False, "status_code": None, "error": "timeout after 3s"}
+    except httpx.TransportError as exc:
+        return {"reachable": False, "status_code": None, "error": f"network error ({type(exc).__name__})"}
+    if resp.status_code == 200:
+        return {"reachable": True, "status_code": 200, "error": None}
+    reasons = {
+        400: "request rejected (check the model name)",
+        401: "API key rejected",
+        403: "API key rejected or lacks access",
+        404: "model not found",
+        429: "rate limited or quota exhausted",
     }
+    return {"reachable": False, "status_code": resp.status_code, "error": reasons.get(resp.status_code, f"HTTP {resp.status_code}")}
+
+
+def _env_list(name: str, default: str) -> list[str]:
+    return [m.strip() for m in os.getenv(name, default).split(",") if m.strip()]
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def check_llm_providers() -> dict[str, Any]:
-    """Check configuration and basic reachability of configured LLM providers."""
-    gemini_configured = bool(os.getenv("GEMINI_API_KEY", "").strip())
-    groq_configured = bool(os.getenv("GROQ_API_KEY", "").strip())
-    ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip().rstrip("/")
+    """Check the LLM providers this triage agent actually uses: Gemini (primary) and Groq (fallback).
 
-    ollama_reachable = False
-    ollama_error: str | None = None
-    try:
-        resp = httpx.get(f"{ollama_url}/api/tags", timeout=2.0)
-        ollama_reachable = resp.status_code == 200
-    except Exception as exc:
-        ollama_error = str(exc)
+    For each configured provider it calls a metadata endpoint (Gemini: the primary model; Groq: the model list),
+    which spends no tokens. It does not prove there is quota left for a full generate call.
+    Use when: you suspect a wrong or expired API key, a missing model, or quota problems behind model fallbacks.
+    Don't use for: PickForMe's own database or tracing (use check_neon_health / fetch_failed_traces).
 
-    return {
-        "gemini": {"configured": gemini_configured, "model": os.getenv("GEMINI_MODEL", "gemini-3-flash-preview")},
-        "groq": {"configured": groq_configured},
-        "ollama": {"base_url": ollama_url, "reachable": ollama_reachable, "error": ollama_error},
+    Returns: gemini {configured, model, fallback_models, reachable, status_code, error} and
+    groq {configured, fallback_models, reachable, status_code, error}. reachable is null when the provider
+    is not configured. error is a short reason such as "API key rejected" or "model not found". API keys are never returned.
+    """
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    gemini_model = os.getenv("GEMINI_MODEL", "gemini-3-flash-preview").strip() or "gemini-3-flash-preview"
+
+    gemini: dict[str, Any] = {
+        "configured": bool(gemini_key),
+        "model": gemini_model,
+        "fallback_models": _env_list("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash,gemini-3.1-flash-lite"),
+        "reachable": None,
+        "status_code": None,
+        "error": None,
     }
+    if gemini_key:
+        gemini.update(
+            _probe_provider(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{gemini_model}",
+                {"x-goog-api-key": gemini_key},
+            )
+        )
+
+    groq: dict[str, Any] = {
+        "configured": bool(groq_key),
+        "fallback_models": _env_list("GROQ_FALLBACK_MODELS", "llama-3.3-70b-versatile,openai/gpt-oss-120b"),
+        "reachable": None,
+        "status_code": None,
+        "error": None,
+    }
+    if groq_key:
+        groq.update(_probe_provider("https://api.groq.com/openai/v1/models", {"Authorization": f"Bearer {groq_key}"}))
+
+    return {"gemini": gemini, "groq": groq}
+
+
+# ---------------------------------------------------------------------------
+# PickForMe GitHub tools
+# ---------------------------------------------------------------------------
 
 
 def _get_github_config() -> tuple[str, str, dict[str, str]]:
@@ -621,6 +1162,12 @@ def _get_github_config() -> tuple[str, str, dict[str, str]]:
     return repo, branch, headers
 
 
+_REPO_NOT_FOUND_STEP = (
+    "Do not retry. The PickForMe repo or branch was not found: tell the user to check PICKFORME_GITHUB_REPO / "
+    "PICKFORME_GITHUB_BRANCH (a private repo also needs GITHUB_TOKEN)."
+)
+
+
 def _zip_priority(rel_path: str) -> tuple[int, str]:
     """Rank src/ implementation files ahead of scripts/, tests/, and docs/."""
     lower = rel_path.lower()
@@ -632,11 +1179,26 @@ def _zip_priority(rel_path: str) -> tuple[int, str]:
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def list_pickforme_files(prefix: str = "src/", max_files: int = 100) -> dict[str, Any]:
-    """List live file paths in the PickForMe GitHub repository filtered by prefix (default: src/)."""
+def list_pickforme_files(
+    prefix: Annotated[
+        str,
+        Field(description="Path prefix to filter by, case-sensitive, no leading slash, e.g. 'src/agent/'. '' lists every file. Default 'src/'."),
+    ] = "src/",
+    max_files: Annotated[int, Field(description="Max paths to return, 1-200. Default 100.")] = 100,
+) -> dict[str, Any]:
+    """List file paths in the live PickForMe GitHub repository (default branch), filtered by a path prefix.
+
+    Use when: you need to know which files exist before reading one, e.g. to find where a pipeline stage lives.
+    Don't use for: searching file contents (use search_pickforme_code) or reading a file (use read_pickforme_file).
+
+    Returns: repo, branch, prefix, total_matched, files[] (sorted paths). truncated=true means total_matched is
+    larger than the number of files returned. Nothing found: no_results=true with a next_step.
+    Errors: {"error", "error_type", "retryable", "next_step"}.
+    """
     repo, branch, headers = _get_github_config()
     clean_prefix = prefix.strip().lstrip("/")
-    safe_limit = max(1, min(max_files, 200))
+    notes: list[str] = []
+    safe_limit = _clamp(max_files, 1, 200, "max_files", notes)
     try:
         resp = httpx.get(
             f"https://api.github.com/repos/{repo}/git/trees/{branch}",
@@ -645,21 +1207,39 @@ def list_pickforme_files(prefix: str = "src/", max_files: int = 100) -> dict[str
             timeout=10.0,
         )
         resp.raise_for_status()
+        tree_payload = resp.json()
         paths = [
             node["path"]
-            for node in resp.json().get("tree", [])
+            for node in tree_payload.get("tree", [])
             if node.get("type") == "blob" and (not clean_prefix or str(node.get("path", "")).startswith(clean_prefix))
         ]
     except Exception as exc:
-        return {"prefix": clean_prefix, "error": f"Failed to list PickForMe files: {exc}"}
+        return _exception_error(exc, GITHUB, not_found_next_step=_REPO_NOT_FOUND_STEP, prefix=clean_prefix)
     paths.sort()
-    return {
+    if tree_payload.get("truncated"):
+        notes.append("GitHub truncated the repository tree, so some files may be missing; use a narrower prefix.")
+    if not paths:
+        return _with_notes(
+            _no_results(
+                f"No files under prefix '{clean_prefix}' in {repo}@{branch}.",
+                "Check the prefix (case-sensitive, no leading slash), e.g. 'src/agent/'. Use prefix='' to list everything.",
+                repo=repo,
+                branch=branch,
+                prefix=clean_prefix,
+            ),
+            notes,
+        )
+    result: dict[str, Any] = {
         "repo": repo,
         "branch": branch,
         "prefix": clean_prefix,
         "total_matched": len(paths),
         "files": paths[:safe_limit],
     }
+    if len(paths) > safe_limit:
+        result["truncated"] = True
+        notes.append(f"Showing {safe_limit} of {len(paths)} files; raise max_files (up to 200) or use a narrower prefix.")
+    return _with_notes(result, notes)
 
 
 def _search_via_zipball(repo: str, branch: str, headers: dict[str, str], query: str, max_results: int) -> list[dict[str, Any]]:
@@ -705,15 +1285,40 @@ def _search_via_zipball(repo: str, branch: str, headers: dict[str, str], query: 
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def search_pickforme_code(query: str, max_results: int = 10) -> list[dict[str, Any]]:
-    """Search PickForMe GitHub repository code or file paths (read-only) to verify live implementation."""
+def search_pickforme_code(
+    query: Annotated[
+        str,
+        Field(description="Plain text to find, not a regex; case-insensitive. Identifiers work best, e.g. 'aligned_stores' or 'budget_filter'."),
+    ],
+    max_results: Annotated[int, Field(description="Max matches to return, 1-20. Default 10.")] = 10,
+) -> dict[str, Any]:
+    """Search the live PickForMe GitHub repository (default branch) for a keyword in file paths and file contents.
+
+    Matches file paths, and lines of .py / .md / .yaml / .yml / .toml / .txt files; src/ files come first.
+    When GITHUB_TOKEN is set, GitHub code search is tried first; its matches have path and html_url but no line number.
+    Use when: checking how PickForMe actually implements something (filters, sorting, budgets) before concluding.
+    Don't use for: reading a whole file (use read_pickforme_file) or listing a folder (use list_pickforme_files).
+
+    Returns: {"matches": [...], "count", "query", "source"}. Each match: path, line (1-based, may be null),
+    snippet (the line, cut at 160 chars, may be null), html_url (may be null), source.
+    possibly_more=true means the result hit max_results. Nothing found: no_results=true with a next_step.
+    Errors: {"error", "error_type", "retryable", "next_step"}.
+    """
     cleaned = query.strip()
     if not cleaned:
-        return [{"error": "query must not be empty."}]
+        return _tool_error(
+            "bad_argument",
+            "query must not be empty.",
+            retryable=False,
+            next_step="Call again with a keyword, e.g. a function or variable name.",
+        )
 
     repo, branch, headers = _get_github_config()
-    safe_limit = max(1, min(max_results, 20))
+    notes: list[str] = []
+    safe_limit = _clamp(max_results, 1, 20, "max_results", notes)
 
+    matches: list[dict[str, Any]] = []
+    source = "zipball"
     try:
         if "Authorization" in headers:
             resp = httpx.get(
@@ -723,22 +1328,67 @@ def search_pickforme_code(query: str, max_results: int = 10) -> list[dict[str, A
                 timeout=10.0,
             )
             if resp.status_code == 200:
-                items = resp.json().get("items", [])
-                return [
-                    {"path": item.get("path"), "name": item.get("name"), "html_url": item.get("html_url"), "source": "code_search"}
-                    for item in items[:safe_limit]
+                source = "code_search"
+                matches = [
+                    {
+                        "path": item.get("path"),
+                        "line": None,
+                        "snippet": None,
+                        "html_url": item.get("html_url"),
+                        "source": "code_search",
+                    }
+                    for item in resp.json().get("items", [])[:safe_limit]
                 ]
-        return _search_via_zipball(repo, branch, headers, cleaned, safe_limit)
+        if source == "zipball":
+            matches = [{**m, "html_url": None} for m in _search_via_zipball(repo, branch, headers, cleaned, safe_limit)]
     except Exception as exc:
-        return [{"error": f"Failed to search PickForMe code: {exc}"}]
+        return _exception_error(exc, GITHUB, not_found_next_step=_REPO_NOT_FOUND_STEP, query=cleaned)
+
+    if not matches:
+        return _with_notes(
+            _no_results(
+                f"No matches for '{cleaned}' in {repo}@{branch}.",
+                "Try a shorter or different keyword (an identifier works best), or browse with list_pickforme_files.",
+                query=cleaned,
+            ),
+            notes,
+        )
+    result: dict[str, Any] = {"matches": matches, "count": len(matches), "query": cleaned, "source": source}
+    if len(matches) >= safe_limit:
+        result["possibly_more"] = True
+        notes.append("Result hit max_results; raise max_results (up to 20) or use a more specific keyword.")
+    return _with_notes(result, notes)
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def read_pickforme_file(path: str, start_line: int = 1, end_line: int = 150) -> dict[str, Any]:
-    """Read a line range (max 200 lines) from a file in the PickForMe GitHub repository."""
+def read_pickforme_file(
+    path: Annotated[
+        str,
+        Field(description="Repo-relative file path, case-sensitive, e.g. 'src/agent/pipeline.py'. No '..' segments."),
+    ],
+    start_line: Annotated[int, Field(description="First line to return, 1-based. Default 1.")] = 1,
+    end_line: Annotated[
+        int, Field(description="Last line to return (inclusive). At most 200 lines are returned per call. Default 150.")
+    ] = 150,
+) -> dict[str, Any]:
+    """Read a range of lines (max 200 per call) from a file in the live PickForMe GitHub repository (default branch).
+
+    Use when: you need the exact implementation after locating it with search_pickforme_code or list_pickforme_files.
+    Don't use for: finding where something is (search first) or reading PickForMe runtime data (use the Neon tools).
+
+    Returns: repo, branch, path, start_line, end_line, total_lines, content (each line prefixed "N: "),
+    has_more and next_start_line (call again with start_line=next_start_line to continue).
+    Errors: {"error", "error_type", "retryable", "next_step"}.
+    """
     clean_path = path.strip().lstrip("/")
     if not clean_path or ".." in clean_path.split("/"):
-        return {"error": "Invalid file path."}
+        return _tool_error(
+            "bad_argument",
+            f"Invalid file path '{path}': it must be a repo-relative path without '..' segments.",
+            retryable=False,
+            next_step="Call again with a path like 'src/agent/pipeline.py' (find it with list_pickforme_files).",
+            path=path,
+        )
 
     repo, branch, headers = _get_github_config()
     raw_headers = {k: v for k, v in headers.items() if k != "Accept"}
@@ -751,13 +1401,35 @@ def read_pickforme_file(path: str, start_line: int = 1, end_line: int = 150) -> 
         resp.raise_for_status()
         lines = resp.text.splitlines()
     except Exception as exc:
-        return {"path": clean_path, "error": f"Failed to read PickForMe file: {exc}"}
+        return _exception_error(
+            exc,
+            GITHUB,
+            not_found_next_step="Do not retry this path. Check it with list_pickforme_files or search_pickforme_code; "
+            "paths are case-sensitive and relative to the repo root.",
+            path=clean_path,
+        )
 
     total = len(lines)
+    if total == 0:
+        return {"repo": repo, "branch": branch, "path": clean_path, "total_lines": 0, "content": "", "has_more": False,
+                "notes": ["The file is empty."]}
+    if start_line > total:
+        return _tool_error(
+            "bad_argument",
+            f"start_line {start_line} is past the end of the file ({total} lines).",
+            retryable=False,
+            next_step=f"Call again with start_line between 1 and {total}.",
+            path=clean_path,
+            total_lines=total,
+        )
+
+    notes: list[str] = []
     safe_start = max(1, start_line)
     safe_end = min(total, max(safe_start, min(end_line, safe_start + 199)))
+    if end_line > safe_start + 199:
+        notes.append(f"Only 200 lines are returned per call; stopped at line {safe_end}.")
     numbered = "\n".join(f"{idx}: {lines[idx - 1]}" for idx in range(safe_start, safe_end + 1))
-    return {
+    result: dict[str, Any] = {
         "repo": repo,
         "branch": branch,
         "path": clean_path,
@@ -765,32 +1437,61 @@ def read_pickforme_file(path: str, start_line: int = 1, end_line: int = 150) -> 
         "end_line": safe_end,
         "total_lines": total,
         "content": numbered,
+        "has_more": safe_end < total,
     }
+    if safe_end < total:
+        result["next_start_line"] = safe_end + 1
+    return _with_notes(result, notes)
+
+
+# ---------------------------------------------------------------------------
+# WRITE tool
+# ---------------------------------------------------------------------------
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False))
 def save_eval_case(
-    case_id: str,
-    title: str,
-    root_cause: str,
-    trace_id: str | None = None,
-    reproduction_input: dict[str, Any] | None = None,
-    expected_behavior: str = "",
-    run_id: str | None = None,
+    case_id: Annotated[
+        str,
+        Field(description="Short slug used as the file name, e.g. 'fsm-stage2-empty-places-tokyo'. Characters other than letters, digits, '-' and '_' become '-'. An existing case with the same id is overwritten."),
+    ],
+    title: Annotated[str, Field(description="One sentence describing the problem.")],
+    root_cause: Annotated[str, Field(description="The verified root cause, based only on what the tools showed.")],
+    trace_id: Annotated[
+        str | None, Field(description="Langfuse trace id (32 hex chars). Optional: derived from run_id when omitted.")
+    ] = None,
+    reproduction_input: Annotated[
+        dict[str, Any] | None,
+        Field(description="JSON object with the input that reproduces the issue, e.g. {\"message\": \"新宿 拉麵\", \"budget\": 1000}."),
+    ] = None,
+    expected_behavior: Annotated[str, Field(description="What PickForMe should do once fixed.")] = "",
+    run_id: Annotated[
+        str | None, Field(description="Neon run id (hyphenated UUID). Preferred: it points to the full record.")
+    ] = None,
 ) -> dict[str, Any]:
-    """Save a verified incident root cause as a structured JSON eval case in evals/cases/.
+    """Save a verified incident as a JSON eval case in evals/cases/ (WRITE: a human must approve each call).
 
-    Store both ids: run_id (Neon, full record) and trace_id (Langfuse). When only run_id is given,
-    trace_id is derived from it.
+    Use when: the root cause is confirmed by tool results and the user agreed to keep it as a regression case.
+    Don't use for: notes or unverified guesses. If the human denies the call, do not retry.
+    Not available in read-only mode (Telegram / Cloud Run).
+
+    Returns: saved (true), path, case_id (the sanitized slug), overwritten (true if a case with this id existed).
+    Errors: {"error", "error_type", "retryable", "next_step"}.
     """
     safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", case_id).strip("-")
     if not safe_id:
-        raise ValueError("case_id must contain at least one alphanumeric character.")
+        return _tool_error(
+            "bad_argument",
+            "case_id must contain at least one letter or digit.",
+            retryable=False,
+            next_step="Call again with a slug such as 'stage2-empty-places-tokyo'.",
+            case_id=case_id,
+        )
 
     env_dir = os.getenv("TRIAGE_EVAL_CASES_DIR", "").strip()
     target_dir = Path(env_dir) if env_dir else DEFAULT_EVAL_CASES_DIR
-    target_dir.mkdir(parents=True, exist_ok=True)
     out_path = target_dir / f"{safe_id}.json"
+    overwritten = out_path.exists()
 
     payload = {
         "case_id": safe_id,
@@ -802,8 +1503,19 @@ def save_eval_case(
         "expected_behavior": expected_behavior,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"saved": True, "path": str(out_path), "case_id": safe_id}
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as exc:
+        return _tool_error(
+            "write_failed",
+            f"Could not write the eval case file ({type(exc).__name__}).",
+            retryable=False,
+            next_step="Do not retry. The eval cases folder is not writable here; tell the user and include the case details in your answer.",
+            detail=str(exc)[:DETAIL_MAX],
+            case_id=safe_id,
+        )
+    return {"saved": True, "path": str(out_path), "case_id": safe_id, "overwritten": overwritten}
 
 
 if __name__ == "__main__":

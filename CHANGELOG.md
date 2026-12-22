@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+### Changed
+- **MCP 工具的錯誤訊息與描述（`src/mcp_server/ops_server.py`、`src/mcp_client.py`、`src/harness.py`）**，計畫見 `docs/superpowers/plans/2026-12-22-mcp-tool-errors-and-descriptions.md`：
+  - 錯誤統一回傳 `error`、`error_type`（config / auth / not_found / bad_argument / rate_limited / timeout / network / upstream_error / connection / schema）、`retryable`、`next_step`，取代原本的 `Failed ...: {exc}`。
+  - 查無資料回傳 `no_results: true` 與下一步；參數被壓低、結果被截斷時寫進 `notes`（`get_trace_spans` 滿 50 筆標 `possibly_truncated`，`read_pickforme_file` 回 `next_start_line`）。
+  - 12 個工具描述補上用途、何時用 / 不用、回傳欄位與單位；每個參數用 `Field(description=...)` 進 MCP schema。
+  - `fetch_failed_traces`、`get_recent_agent_runs`、`search_pickforme_code` 改回傳物件（`traces` / `runs` / `matches` 加上 `count`），以便附上 `notes` 與 `no_results`。
+  - 把 Langfuse trace id 誤傳成 Neon run_id 時直接說明並指向 `get_trace_spans`；`save_eval_case` 回傳 `overwritten`，寫入失敗回傳錯誤而非例外。
+  - `get_trace_spans` 每個 span 新增 `duration_ms`（由開始／結束時間計算）。
+
+### Fixed
+- **`fetch_failed_traces` 預設回傳所有 trace**：`only_errors` 預設改為 `True`，名稱與行為一致。
+- **`check_llm_providers` 只 ping Ollama**：改為檢查實際使用的 Gemini（主模型）與 Groq（備援），以不耗 token 的 metadata 端點測試；移除 Ollama 檢查與 `OLLAMA_BASE_URL`。
+- **工具逾時時模型拿到 `{"error": ""}`**：`MCPStdioClient.call_tool` 逾時改回明確的 timeout 錯誤；`isError` 結果轉成結構化錯誤；Harness 例外訊息為空時補上例外類別。
+- **唯讀模式仍把 `save_eval_case` 給模型**：`TriageHarness(read_only=True)` 不再提供任何 WRITE 工具。
+
 ### Fixed
 - **`get_trace_spans` 收到 Neon run_id 時查不到 trace（`src/mcp_server/ops_server.py`、`skills/triage-langfuse-trace.md`）**：
   - 原本帶連字號的 PickForMe `run_id` 會被原樣當成 Langfuse trace id 查詢，回傳 0 筆且不報錯，排查時容易誤判成「這筆沒有 trace」。

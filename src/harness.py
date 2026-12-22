@@ -473,6 +473,26 @@ class GeminiClient:
         return contents
 
 
+def _exception_to_tool_error(exc: Exception) -> dict[str, Any]:
+    """Turn an exception raised while running a tool into an error the model can act on (never an empty string)."""
+    name = type(exc).__name__
+    text = str(exc).strip()
+    if isinstance(exc, TimeoutError):
+        return {
+            "error": f"Tool call timed out ({name}).",
+            "error_type": "timeout",
+            "retryable": True,
+            "next_step": "Retry once. If it times out again, skip this tool and say which data is missing.",
+        }
+    return {
+        "error": f"{name}: {text}" if text else f"{name} (no message)",
+        "error_type": "tool_exception",
+        "retryable": False,
+        "next_step": "Do not retry with the same arguments. Check them against the tool's parameter descriptions, "
+        "or report the error.",
+    }
+
+
 class TriageHarness:
     """Minimal ReAct Agent Harness with Progressive Skills, Permission Gate, and Circuit Breaker."""
 
@@ -495,6 +515,9 @@ class TriageHarness:
         self.on_event = on_event
 
         self.tools: dict[str, ToolSpec] = dict(tools or {})
+        if read_only:
+            # Do not even offer WRITE tools in read-only mode; a denied call only wastes a ReAct step.
+            self.tools = {name: spec for name, spec in self.tools.items() if spec.permission != ToolPermission.WRITE}
         self.tools["load_skill"] = ToolSpec(
             name="load_skill",
             description="按需載入指定名稱的 troubleshooting skill SOP。",
@@ -511,7 +534,7 @@ class TriageHarness:
         """Build system prompt exposing only the skill index (Progressive Disclosure)."""
         skill_index = self.skill_loader.format_index_for_prompt()
         if self.read_only:
-            write_rule = "3. 目前為唯讀排查模式，禁止呼叫 `WRITE` 工具（如 `save_eval_case`），也不要詢問是否存入 Eval 測試集。"
+            write_rule = "3. 目前為唯讀排查模式，沒有提供任何 `WRITE` 工具，也不要詢問是否存入 Eval 測試集。"
             eval_tail = "（唯讀模式請勿詢問是否存入 Eval）。"
         else:
             write_rule = "3. `WRITE` 權限工具（如 `save_eval_case`）需要人類確認；若被拒絕，請尊重決定並停止寫入。"
@@ -522,8 +545,9 @@ class TriageHarness:
             "1. 開始排查前，先根據問題類型呼叫 `load_skill(name)` 載入對應的 SOP。\n"
             "2. 僅能依據工具實際回傳的觀測結果下結論，不可猜測未驗證的資訊；若輸出出現 `[truncated` 或需確認程式篩選/排序邏輯，必須呼叫 `get_agent_step_detail`、`get_agent_llm_calls`（PickForMe 完整 LLM prompt／回覆只存在 Neon，Langfuse 只留摘要）、`get_observation_detail` 或 GitHub 查碼工具（`search_pickforme_code` / `read_pickforme_file`）補查，查不到則明確說明。\n"
             f"{write_rule}\n"
-            "4. 盡量在同一個回合平行呼叫多個互相獨立的唯讀工具（例如同時載入 SOP 並查詢 traces / DB / LLM 狀態），以壓低 LLM 回合數與延遲。\n"
-            f"5. 回覆對象是工程師，請保持精簡直接：用短條列給出「根因」、「關鍵證據（run_id / trace_id / 欄位）」與「建議處置」，控制在 150–250 字內，避免客套話、重複敘述或假裝代表產品團隊承諾排程{eval_tail}\n\n"
+            "4. 工具回傳 `error` 時依 `retryable` 與 `next_step` 處理：`retryable` 為 false 時不要用相同參數重試；回傳 `no_results` 代表查詢成功但沒有資料，依 `next_step` 調整條件或如實說明。\n"
+            "5. 盡量在同一個回合平行呼叫多個互相獨立的唯讀工具（例如同時載入 SOP 並查詢 traces / DB / LLM 狀態），以壓低 LLM 回合數與延遲。\n"
+            f"6. 回覆對象是工程師，請保持精簡直接：用短條列給出「根因」、「關鍵證據（run_id / trace_id / 欄位）」與「建議處置」，控制在 150–250 字內，避免客套話、重複敘述或假裝代表產品團隊承諾排程{eval_tail}\n\n"
             f"可用 Skills 清單：\n{skill_index}"
         )
 
@@ -643,7 +667,12 @@ class TriageHarness:
         spec = self.tools.get(tc.name)
         if spec is None:
             recorder.record(step, "tool_call", {"tool": tc.name, "arguments": tc.arguments, "permission": "UNKNOWN"})
-            result = {"error": f"Unknown tool '{tc.name}'"}
+            result = {
+                "error": f"Unknown tool '{tc.name}'",
+                "error_type": "unknown_tool",
+                "retryable": False,
+                "next_step": "Use only the tools listed in this request.",
+            }
             recorder.record(step, "tool_result", {"tool": tc.name, "result": result})
             return result
 
@@ -672,6 +701,6 @@ class TriageHarness:
             recorder.record(step, "tool_result", {"tool": tc.name, "result": output})
             return output
         except Exception as exc:
-            error_result = {"error": str(exc)}
+            error_result = _exception_to_tool_error(exc)
             recorder.record(step, "tool_result", {"tool": tc.name, "result": error_result})
             return error_result
