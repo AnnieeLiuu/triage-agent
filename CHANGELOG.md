@@ -11,7 +11,7 @@
   - 12 個工具描述補上用途、何時用 / 不用、回傳欄位與單位；每個參數用 `Field(description=...)` 進 MCP schema。
   - `fetch_failed_traces`、`get_recent_agent_runs`、`search_pickforme_code` 改回傳物件（`traces` / `runs` / `matches` 加上 `count`），以便附上 `notes` 與 `no_results`。
   - 把 Langfuse trace id 誤傳成 Neon run_id 時直接說明並指向 `get_trace_spans`；`save_eval_case` 回傳 `overwritten`，寫入失敗回傳錯誤而非例外。
-  - `get_trace_spans` 每個 span 新增 `duration_ms`（由開始／結束時間計算）。
+  - `get_trace_spans` 每個 span 新增 `duration_ms`（由開始／結束時間計算）；描述註明 GENERATION span 的 `duration_ms` 不代表 LLM 耗時（PickForMe 在呼叫結束後才建立 generation），LLM 耗時請看 `get_agent_llm_calls` 的 `latency_ms`。
 
 ### Fixed
 - **`fetch_failed_traces` 預設回傳所有 trace**：`only_errors` 預設改為 `True`，名稱與行為一致。

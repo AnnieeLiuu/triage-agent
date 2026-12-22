@@ -146,6 +146,14 @@ def test_get_trace_spans_computes_duration_ms(monkeypatch: pytest.MonkeyPatch):
     assert res["spans"][0]["duration_ms"] == 1250.0
 
 
+def test_get_trace_spans_description_warns_generation_duration():
+    """GENERATION spans are created after the LLM call ends, so duration_ms must not be read as LLM latency."""
+    tool = next(t for t in asyncio.run(mcp.list_tools()) if t.name == "get_trace_spans")
+    description = tool.description or ""
+    assert "GENERATION spans: duration_ms does not show LLM call time" in description
+    assert "get_agent_llm_calls latency_ms" in description
+
+
 # --- Neon tools: wrong id kind, not found ------------------------------------
 
 

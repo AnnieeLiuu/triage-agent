@@ -536,6 +536,8 @@ def get_trace_spans(
     Each span: id (use with get_observation_detail), parent_observation_id, name, type, level, status_message,
     start_time / end_time (UTC ISO 8601), duration_ms (computed from start/end), latency (raw Langfuse value),
     input / output (strings cut at 240 chars, lists at 20 items), usage (input/output/total tokens).
+    GENERATION spans: duration_ms does not show LLM call time (PickForMe creates the generation after the call
+    ends, so it reads about 1 ms); for LLM call time use get_agent_llm_calls latency_ms.
     At most 50 spans are returned; possibly_truncated=true means there may be more.
     No spans: no_results=true with a next_step. Errors: {"error", "error_type", "retryable", "next_step"}.
     """
