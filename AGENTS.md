@@ -21,6 +21,9 @@
      - 存在多種架構方案需要取捨。
    - **可免寫 Plan 直接實作**：單純局部 bugfix、文案／SOP 小修、單純補測試。
 
+5. **改程式前先開 issue，PR 寫 `Closes #N`**
+   - 用繁體中文在 issue 寫清楚問題、原因與修法，以結論為主；PR 描述寫 `Closes #N`，合併時自動關閉 issue。
+
 ## 2. 關鍵架構與實作約束
 
 - **MCP Stdio 環境變數繼承（`src/mcp_client.py`）**：
