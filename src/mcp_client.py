@@ -24,6 +24,7 @@ class MCPStdioClient:
         args: list[str] | None = None,
         env: dict[str, str] | None = None,
         cwd: str | None = None,
+        call_timeout_s: float = 30.0,
     ) -> None:
         resolved_env = dict(os.environ)
         if env is not None:
@@ -38,6 +39,7 @@ class MCPStdioClient:
         self._thread: threading.Thread | None = None
         self._stop_event: asyncio.Event | None = None
         self._session: ClientSession | None = None
+        self.call_timeout_s = call_timeout_s
 
     def __enter__(self) -> MCPStdioClient:
         self._loop = asyncio.new_event_loop()
@@ -111,7 +113,17 @@ class MCPStdioClient:
             return self._extract_result(res)
 
         fut = asyncio.run_coroutine_threadsafe(_invoke(), self._loop)
-        return fut.result(timeout=30)
+        try:
+            return fut.result(timeout=self.call_timeout_s)
+        except TimeoutError:
+            # concurrent.futures.TimeoutError has an empty message; give the model a usable error instead.
+            fut.cancel()
+            return {
+                "error": f"Tool '{name}' did not return within {self.call_timeout_s:g} seconds.",
+                "error_type": "timeout",
+                "retryable": True,
+                "next_step": "Retry once. If it times out again, skip this tool and say which data could not be fetched.",
+            }
 
     def build_tool_specs(self) -> dict[str, ToolSpec]:
         """Discover tools from the MCP server and wrap each as a Harness ToolSpec."""
@@ -140,6 +152,16 @@ class MCPStdioClient:
 
     @staticmethod
     def _extract_result(call_result: Any) -> Any:
+        if getattr(call_result, "isError", False):
+            contents = getattr(call_result, "content", None) or []
+            message = " ".join(getattr(c, "text", "") or "" for c in contents).strip()
+            return {
+                "error": message[:500] or "The tool raised an error without a message.",
+                "error_type": "tool_exception",
+                "retryable": False,
+                "next_step": "Do not retry with the same arguments. Check them against the tool's parameter "
+                "descriptions, or report the error.",
+            }
         structured = getattr(call_result, "structuredContent", None)
         if structured is not None:
             return structured.get("result", structured) if isinstance(structured, dict) else structured

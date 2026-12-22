@@ -44,11 +44,12 @@ def test_langfuse_tools_handle_missing_keys(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
 
     traces = fetch_failed_traces()
-    assert len(traces) == 1
-    assert "error" in traces[0]
+    assert traces["error_type"] == "config"
+    assert traces["retryable"] is False
+    assert "LANGFUSE_PUBLIC_KEY" in traces["error"]
 
     spans = get_trace_spans("trace-123")
-    assert "error" in spans
+    assert spans["error_type"] == "config"
 
 
 def test_check_neon_health_missing_database_url(monkeypatch: pytest.MonkeyPatch):
@@ -57,22 +58,75 @@ def test_check_neon_health_missing_database_url(monkeypatch: pytest.MonkeyPatch)
     assert res["ok"] is False
     assert "DATABASE_URL" in res["error"]
 
+    assert res["retryable"] is False
+    assert "next_step" in res
+
     runs = get_recent_agent_runs()
-    assert len(runs) == 1
-    assert "DATABASE_URL" in runs[0]["error"]
+    assert "DATABASE_URL" in runs["error"]
+    assert runs["error_type"] == "config"
 
 
 def test_check_llm_providers_never_leaks_keys(monkeypatch: pytest.MonkeyPatch):
+    """Bug fix: checks the providers the agent really uses (Gemini + Groq), offline, and never echoes keys."""
     monkeypatch.setenv("GEMINI_API_KEY", "secret-gemini-key")
     monkeypatch.setenv("GROQ_API_KEY", "secret-groq-key")
-    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:19999")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-test-model")
+    calls: list[tuple[str, dict[str, str]]] = []
 
+    class FakeResp:
+        def __init__(self, status_code: int) -> None:
+            self.status_code = status_code
+
+    def fake_get(url: str, headers: dict[str, str] | None = None, **kwargs: Any) -> FakeResp:
+        calls.append((url, dict(headers or {})))
+        return FakeResp(200 if "googleapis" in url else 401)
+
+    import httpx
+
+    monkeypatch.setattr(httpx, "get", fake_get)
     res = check_llm_providers()
     serialized = json.dumps(res)
     assert res["gemini"]["configured"] is True
+    assert res["gemini"]["reachable"] is True
+    assert res["gemini"]["model"] == "gemini-test-model"
     assert res["groq"]["configured"] is True
+    assert res["groq"]["reachable"] is False
+    assert res["groq"]["error"] == "API key rejected"
+    assert "ollama" not in res
     assert "secret-gemini-key" not in serialized
     assert "secret-groq-key" not in serialized
+    assert any("gemini-test-model" in url for url, _ in calls)
+    assert any("api.groq.com" in url for url, _ in calls)
+    assert all("secret" not in url for url, _ in calls)
+
+
+def test_check_llm_providers_skips_unconfigured(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    import httpx
+
+    def fail_get(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("no network call expected when nothing is configured")
+
+    monkeypatch.setattr(httpx, "get", fail_get)
+    res = check_llm_providers()
+    assert res["gemini"]["configured"] is False
+    assert res["gemini"]["reachable"] is None
+    assert res["groq"]["reachable"] is None
+
+
+def test_check_llm_providers_reports_timeout(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    import httpx
+
+    def timeout_get(*args: Any, **kwargs: Any) -> None:
+        raise httpx.ConnectTimeout("slow")
+
+    monkeypatch.setattr(httpx, "get", timeout_get)
+    res = check_llm_providers()
+    assert res["gemini"]["reachable"] is False
+    assert "timeout" in res["gemini"]["error"]
 
 
 def test_save_eval_case_writes_sanitized_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -156,8 +210,9 @@ def test_get_recent_agent_runs_query_and_chat_id_filters(monkeypatch: pytest.Mon
     import psycopg
 
     monkeypatch.setattr(psycopg, "connect", lambda *a, **kw: FakeConn())
-    runs = get_recent_agent_runs(limit=3, query="咖啡", chat_id=12345)
-    assert len(runs) == 1
+    result = get_recent_agent_runs(limit=3, query="咖啡", chat_id=12345)
+    runs = result["runs"]
+    assert result["count"] == 1
     assert runs[0]["run_id"] == "run-1"
     assert runs[0]["langfuse_trace_id"] == _trace_id_for_run("run-1")
     assert runs[0]["steps"][0]["tool_output"] == {"ok": True}
@@ -253,8 +308,10 @@ def test_search_pickforme_code_zipball_without_token(monkeypatch: pytest.MonkeyP
     import httpx
 
     monkeypatch.setattr(httpx, "get", lambda *a, **kw: FakeResp())
-    matches = search_pickforme_code("aligned_stores", max_results=1)
+    result = search_pickforme_code("aligned_stores", max_results=1)
+    matches = result["matches"]
     assert len(matches) == 1
+    assert result["possibly_more"] is True
     assert matches[0]["path"] == "src/pipeline.py"
     assert matches[0]["line"] == 2
     assert matches[0]["source"] == "zip_content_search"
@@ -367,7 +424,10 @@ def test_get_agent_llm_calls_lists_and_paginates_full_prompt(monkeypatch: pytest
     assert detail["completion"]["total_chars"] == 400
 
     missing = get_agent_llm_calls("run-1", call_index=9)
-    assert missing["error"] == "LLM call not found."
+    assert missing["error_type"] == "not_found"
+    assert missing["retryable"] is False
+    assert missing["available_call_indexes"] == [1, 2]
+    assert "[1, 2]" in missing["next_step"]
 
 
 def test_get_agent_llm_calls_reports_missing_table(monkeypatch: pytest.MonkeyPatch):
@@ -378,6 +438,8 @@ def test_get_agent_llm_calls_reports_missing_table(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(psycopg, "connect", lambda *a, **kw: _FakeConn(cursor))
     res = get_agent_llm_calls("run-1")
     assert "init_db" in res["error"]
+    assert res["error_type"] == "schema"
+    assert res["retryable"] is False
     assert not any("FROM agent_llm_calls" in q for q in cursor.queries)
 
 
@@ -416,7 +478,7 @@ def test_fetch_failed_traces_and_spans_expose_neon_run_id(monkeypatch: pytest.Mo
         return observations
 
     monkeypatch.setattr("src.mcp_server.ops_server._fetch_observations", fake_fetch)
-    traces = fetch_failed_traces(only_errors=True)
+    traces = fetch_failed_traces(only_errors=True)["traces"]
     assert "metadata" in captured["fields"]
     assert traces[0]["run_id"] == "run-1"
     assert traces[0]["name"] == "handle-user-request"

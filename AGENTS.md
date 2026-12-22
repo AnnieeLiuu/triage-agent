@@ -34,6 +34,7 @@
   - 需驗證 `X-Telegram-Bot-Api-Secret-Token` 與 `TELEGRAM_ALLOWED_USER_ID`。
   - 模型輸出透過 `_markdown_to_telegram_html()` 轉為 Telegram HTML（`parse_mode="HTML"`），若送出失敗或超長則自動降級為純文字送出，確保不漏訊。
   - `_run_triage_and_reply` 透過 `await asyncio.to_thread(...)` 執行，避免阻塞 FastAPI Event Loop（同時確保 Cloud Run CPU 在請求期間不被節流）。
+- **MCP 工具回傳規範（`src/mcp_server/ops_server.py`）**：錯誤一律用 `_tool_error` / `_exception_error` / `_config_error`（含 `retryable` 與 `next_step`），查無資料用 `_no_results`，參數被調整或結果被截斷寫進 `notes`；每個工具描述要有 Use when / Don't use for / Returns，每個參數用 `Annotated[..., Field(description=...)]`，`tests/test_tool_errors.py` 會擋下漏寫。
 - **資安**：嚴禁讀取、印出或提交 `.env` 內的任何真實金鑰。
 
 ## 3. 文件職責分工（避免本檔膨脹）
