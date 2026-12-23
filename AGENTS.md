@@ -21,8 +21,10 @@
      - 存在多種架構方案需要取捨。
    - **可免寫 Plan 直接實作**：單純局部 bugfix、文案／SOP 小修、單純補測試。
 
-5. **改程式前先開 issue，PR 寫 `Closes #N`**
-   - 用繁體中文在 issue 寫清楚問題、原因與修法，以結論為主；PR 描述寫 `Closes #N`，合併時自動關閉 issue。
+5. **Issue 先行規範**
+   1. **改程式前先開 issue**：凡改到程式、測試、設定或 CI／部署檔（如 `src/`、`tests/`、`scripts/`、`.github/`、`Dockerfile`、`cloudbuild.yaml`），先用繁體中文開 issue，簡短寫問題、原因與修法結論。程式會讀取的 prompt、skill 檔不算文件。純文件小修（錯字、補充說明）可免。
+   2. **跟 Plan 分工**：需要寫 Plan 時，issue 只寫為什麼要改並連到計畫文件，細節寫在計畫裡。
+   3. **PR 連回 issue**：PR 描述寫 `Closes #N`，合併時自動關閉 issue。
 
 ## 2. 關鍵架構與實作約束
 
