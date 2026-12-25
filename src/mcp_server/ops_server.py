@@ -50,6 +50,13 @@ TOOL_PERMISSIONS: dict[str, str] = {
 
 PICKFORME_ROOT_TRACE_NAME = "handle-user-request"
 TRACE_SPANS_LIMIT = 50
+# Before PickForMe#2 (deployed 2026-12-23T02:20Z) generations were created after the LLM call ended and read ~1 ms;
+# real LLM calls take far longer (the shortest seen since the fix is ~1.2 s), so under 10 ms means an old-style record.
+GENERATION_OLD_STYLE_MS = 10
+GENERATION_OLD_STYLE_NOTE = (
+    "duration_ms under 10 ms on a GENERATION span is an old-style PickForMe record (runs before 2026-12-23T02:20Z), "
+    "not the LLM call time; use get_agent_llm_calls latency_ms instead."
+)
 DETAIL_MAX = 300
 
 LANGFUSE = "Langfuse"
@@ -536,8 +543,9 @@ def get_trace_spans(
     Each span: id (use with get_observation_detail), parent_observation_id, name, type, level, status_message,
     start_time / end_time (UTC ISO 8601), duration_ms (computed from start/end), latency (raw Langfuse value),
     input / output (strings cut at 240 chars, lists at 20 items), usage (input/output/total tokens).
-    GENERATION spans: duration_ms does not show LLM call time (PickForMe creates the generation after the call
-    ends, so it reads about 1 ms); for LLM call time use get_agent_llm_calls latency_ms.
+    GENERATION spans: for runs created at or after 2026-12-23T02:20Z, duration_ms is the LLM call time.
+    A GENERATION duration_ms under 10 ms is an old-style record (PickForMe used to create the generation after
+    the call ended) and carries a duration_note; for those, use get_agent_llm_calls latency_ms instead.
     At most 50 spans are returned; possibly_truncated=true means there may be more.
     No spans: no_results=true with a next_step. Errors: {"error", "error_type", "retryable", "next_step"}.
     """
@@ -591,6 +599,9 @@ def get_trace_spans(
         }
         for obs in observations
     ]
+    for span in spans:
+        if span["type"] == "GENERATION" and span["duration_ms"] is not None and span["duration_ms"] < GENERATION_OLD_STYLE_MS:
+            span["duration_note"] = GENERATION_OLD_STYLE_NOTE
     run_id = next((rid for rid in (_run_id_from_metadata(obs.get("metadata")) for obs in observations) if rid), None)
     result: dict[str, Any] = {
         **ids,

@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Fixed
+- **`get_trace_spans` 的 GENERATION `duration_ms` 說明已部分過時（`src/mcp_server/ops_server.py`，#7）**：
+  - PickForMe#2（2026-12-23T02:20Z 部署）之後，GENERATION span 的 `duration_ms` 就是 LLM 耗時（例如 run `47208239-…` 的 Gemini 16,513ms，與 Neon `latency_ms` 16,512ms 一致）；原本「不代表 LLM 耗時」的說法會讓模型不採信新 run 的正確數字。
+  - 描述改為只對舊版紀錄適用：`created_at` 在 2026-12-23T02:20Z 之後的 run 可直接使用，GENERATION `duration_ms` 小於 10ms 的是舊版紀錄，請改看 `get_agent_llm_calls` 的 `latency_ms`。
+  - GENERATION span 的 `duration_ms` 小於 10ms 時，該 span 會多一個 `duration_note` 提醒；其他類型的 span 與 10ms 以上的不變。
+
 ### Changed
 - **MCP 工具的錯誤訊息與描述（`src/mcp_server/ops_server.py`、`src/mcp_client.py`、`src/harness.py`）**，計畫見 `docs/superpowers/plans/2026-12-22-mcp-tool-errors-and-descriptions.md`：
   - 錯誤統一回傳 `error`、`error_type`（config / auth / not_found / bad_argument / rate_limited / timeout / network / upstream_error / connection / schema）、`retryable`、`next_step`，取代原本的 `Failed ...: {exc}`。
@@ -11,7 +17,7 @@
   - 12 個工具描述補上用途、何時用 / 不用、回傳欄位與單位；每個參數用 `Field(description=...)` 進 MCP schema。
   - `fetch_failed_traces`、`get_recent_agent_runs`、`search_pickforme_code` 改回傳物件（`traces` / `runs` / `matches` 加上 `count`），以便附上 `notes` 與 `no_results`。
   - 把 Langfuse trace id 誤傳成 Neon run_id 時直接說明並指向 `get_trace_spans`；`save_eval_case` 回傳 `overwritten`，寫入失敗回傳錯誤而非例外。
-  - `get_trace_spans` 每個 span 新增 `duration_ms`（由開始／結束時間計算）；描述註明 GENERATION span 的 `duration_ms` 不代表 LLM 耗時（PickForMe 在呼叫結束後才建立 generation），LLM 耗時請看 `get_agent_llm_calls` 的 `latency_ms`。
+  - `get_trace_spans` 每個 span 新增 `duration_ms`（由開始／結束時間計算）；GENERATION span 的耗時說明見上方 Fixed（#7）。
 
 ### Fixed
 - **`fetch_failed_traces` 預設回傳所有 trace**：`only_errors` 預設改為 `True`，名稱與行為一致。

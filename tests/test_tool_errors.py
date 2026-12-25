@@ -146,12 +146,56 @@ def test_get_trace_spans_computes_duration_ms(monkeypatch: pytest.MonkeyPatch):
     assert res["spans"][0]["duration_ms"] == 1250.0
 
 
-def test_get_trace_spans_description_warns_generation_duration():
-    """GENERATION spans are created after the LLM call ends, so duration_ms must not be read as LLM latency."""
+def test_get_trace_spans_description_scopes_generation_duration_caveat():
+    """Since PickForMe#2 (deployed 2026-12-23T02:20Z) GENERATION duration_ms is the real LLM time; only old runs read ~1 ms."""
     tool = next(t for t in asyncio.run(mcp.list_tools()) if t.name == "get_trace_spans")
     description = tool.description or ""
-    assert "GENERATION spans: duration_ms does not show LLM call time" in description
+    assert "does not show LLM call time" not in description
+    assert "2026-12-23T02:20Z" in description
+    assert "under 10 ms" in description
     assert "get_agent_llm_calls latency_ms" in description
+
+
+def _generation_span(duration_end: str, span_type: str = "GENERATION") -> dict[str, Any]:
+    return {
+        "id": "g1",
+        "traceId": "t",
+        "type": span_type,
+        "name": "llm-call:gemini",
+        "startTime": "2026-12-22T10:00:00Z",
+        "endTime": duration_end,
+    }
+
+
+def test_get_trace_spans_notes_old_style_generation_duration(monkeypatch: pytest.MonkeyPatch):
+    """Old PickForMe runs created the generation after the call ended, so it reads about 1 ms."""
+    _fake_langfuse(monkeypatch, [_generation_span("2026-12-22T10:00:00.001Z")])
+    span = get_trace_spans("t")["spans"][0]
+    assert span["duration_ms"] == 1.0
+    assert "get_agent_llm_calls" in span["duration_note"]
+    assert "latency_ms" in span["duration_note"]
+
+
+@pytest.mark.parametrize(
+    ("end_time", "span_type"),
+    [
+        ("2026-12-22T10:00:16.513Z", "GENERATION"),  # real LLM time after the PickForMe fix
+        ("2026-12-22T10:00:00.010Z", "GENERATION"),  # exactly 10 ms: not below the threshold
+        ("2026-12-22T10:00:00.001Z", "SPAN"),  # short non-GENERATION spans are normal
+    ],
+)
+def test_get_trace_spans_leaves_other_spans_without_duration_note(
+    monkeypatch: pytest.MonkeyPatch, end_time: str, span_type: str
+):
+    _fake_langfuse(monkeypatch, [_generation_span(end_time, span_type)])
+    span = get_trace_spans("t")["spans"][0]
+    assert "duration_note" not in span
+
+
+def test_get_trace_spans_no_duration_note_without_end_time(monkeypatch: pytest.MonkeyPatch):
+    obs = {"id": "g1", "traceId": "t", "type": "GENERATION", "startTime": "2026-12-22T10:00:00Z", "endTime": None}
+    _fake_langfuse(monkeypatch, [obs])
+    assert "duration_note" not in get_trace_spans("t")["spans"][0]
 
 
 # --- Neon tools: wrong id kind, not found ------------------------------------
