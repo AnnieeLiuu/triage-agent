@@ -20,6 +20,17 @@ def test_list_and_load_skills():
     assert "fetch_failed_traces" in content
 
 
+def test_langfuse_sop_requires_card_content_check():
+    """#10: a completed run can still ship a wrong card, so the SOP must compare the card with state_3 data."""
+    content = SkillLoader(Path("skills")).load_skill("triage-langfuse-trace")
+    assert "卡片內容核對" in content
+    assert "aligned_stores" in content and "card_content" in content
+    assert "get_agent_step_detail" in content
+    # Payment falls back to Google acceptsCreditCards when Tabelog credit_cards is empty: not an error by itself.
+    assert "acceptsCreditCards" in content
+    assert "不可判為「產出正常」" in content
+
+
 def test_load_missing_skill_raises():
     loader = SkillLoader(Path("skills"))
     with pytest.raises(FileNotFoundError, match="Available skills"):
