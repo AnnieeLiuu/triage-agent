@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Changed
+- **排查回覆要引用工具回傳的實際數值（`src/harness.py`、`skills/triage-langfuse-trace.md`，#9）**，計畫見 `docs/superpowers/plans/2026-12-25-cite-measured-values.md`：
+  - 線上排查 run `85c50892-…` 時，bot 寫「該步驟耗時 9.6 秒（含 timeout 與 retry）」；實際是 Gemini 8,912ms 後回 503、沒有重試，qwen 733ms 成功，bot 手上有這些數字卻沒引用。
+  - System Prompt 第 2 條補一句：說明耗時、錯誤或備援時，要引用工具回傳的實際數值與欄位；資料沒有顯示的機制（重試、timeout 設定、原因推測）不可寫成事實。條號與 150–250 字限制不變。
+  - SOP「輸出具體結論」同步寫明，並附耗時例子。
+
 ### Added
 - **排查 SOP 新增「卡片內容核對」（`skills/triage-langfuse-trace.md`，#10）**：
   - run `85c50892-…` 流程沒有報錯，排查卻把有錯的推薦卡片判為「產出正常」（地址用錯分店、評分被截斷導致排名錯，見 AnnieeLiuu/pickforme#11、#12）。

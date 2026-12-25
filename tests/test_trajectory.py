@@ -423,3 +423,9 @@ def test_system_prompt_concise_operator_guidance(tmp_path: Path):
     )
     ro_prompt = ro_harness.build_system_prompt()
     assert "不要詢問是否存入 Eval 測試集" in ro_prompt
+
+    # #9: timing / error / fallback conclusions must cite measured values; unshown mechanisms are not facts.
+    for p in (prompt, ro_prompt):
+        assert "要引用工具回傳的實際數值與欄位" in p
+        assert "agent_llm_calls.latency_ms" in p
+        assert "不可寫成事實" in p

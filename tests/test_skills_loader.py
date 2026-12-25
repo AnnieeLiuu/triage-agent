@@ -31,6 +31,13 @@ def test_langfuse_sop_requires_card_content_check():
     assert "不可判為「產出正常」" in content
 
 
+def test_langfuse_sop_requires_citing_measured_values():
+    """#9: the conclusion step must cite tool-returned numbers and not present unshown mechanisms as facts."""
+    content = SkillLoader(Path("skills")).load_skill("triage-langfuse-trace")
+    assert "agent_llm_calls.latency_ms" in content
+    assert "不可寫成事實" in content
+
+
 def test_load_missing_skill_raises():
     loader = SkillLoader(Path("skills"))
     with pytest.raises(FileNotFoundError, match="Available skills"):
