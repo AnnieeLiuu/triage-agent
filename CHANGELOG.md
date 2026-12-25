@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Added
+- **排查 SOP 新增「卡片內容核對」（`skills/triage-langfuse-trace.md`，#10）**：
+  - run `85c50892-…` 流程沒有報錯，排查卻把有錯的推薦卡片判為「產出正常」（地址用錯分店、評分被截斷導致排名錯，見 AnnieeLiuu/pickforme#11、#12）。
+  - 新增第 4 步：run 有產出卡片時，用 `get_agent_step_detail` 取 `state_3_tabelog` 的 `aligned_stores` / `stores_searched` 與 `state_4_synthesis` 的 `card_content` 逐店比對；未核對前不可判為「產出正常」。只給 run_id 要求查一下時也要做。
+  - 列出檢查點：分店是否一致、評分是否被截斷、支付方式（Tabelog `credit_cards` 為空時改用 Google `acceptsCreditCards` 是刻意設計，兩邊都沒有才算錯）。
+  - 原第 4–6 步順延為第 5–7 步。
+
 ### Fixed
 - **`get_trace_spans` 的 GENERATION `duration_ms` 說明已部分過時（`src/mcp_server/ops_server.py`，#7）**：
   - PickForMe#2（2026-12-23T02:20Z 部署）之後，GENERATION span 的 `duration_ms` 就是 LLM 耗時（例如 run `47208239-…` 的 Gemini 16,513ms，與 Neon `latency_ms` 16,512ms 一致）；原本「不代表 LLM 耗時」的說法會讓模型不採信新 run 的正確數字。
