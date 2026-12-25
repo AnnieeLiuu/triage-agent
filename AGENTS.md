@@ -14,17 +14,19 @@
      1. `python -m ruff check src tests cli.py`
      2. `python -m pytest -q`
      3. **變更防呆檢查**：若 `origin/main..HEAD` 改動了 `src/` 或 `cli.py`，但未同步更新 `tests/` 下的測試檔案 **或** 未更新任何 `*.md` 文件，hook 會直接阻擋 `git push`（僅在純緊急狀況且經人類同意時才可使用 `--no-verify`）。
-4. **中大型異動須先寫 Plan（`docs/superpowers/plans/YYYY-MM-DD-<topic>.md`）**
-   - **必須先寫 Plan 並確認後再實作**：
-     - 新增或變更對外介面（MCP tools、FastAPI endpoints、CLI 參數、環境變數）。
-     - 預期修改 **3 個以上程式碼檔案**（不含 `tests/`），或調整 `harness.py` 核心流程與 System Prompt 策略。
-     - 存在多種架構方案需要取捨。
-   - **可免寫 Plan 直接實作**：單純局部 bugfix、文案／SOP 小修、單純補測試。
+4. **Plan 只留給需要權衡方案的大改動（`docs/superpowers/plans/YYYY-MM-DD-<topic>.md`）**
+   - 有多種做法要取捨、且改動大（例如重寫 `harness.py` 核心流程、大幅變更對外介面）時，先寫 Plan 並確認後再實作。
+   - 其他改動（bugfix、小功能、prompt／SOP 調整、補測試）直接開 PR，原因寫在 PR 描述；小 PR 不需要另外寫 review 留言。
 
-5. **Issue 先行規範**
-   1. **改程式前先開 issue**：凡改到程式、測試、設定或 CI／部署檔（如 `src/`、`tests/`、`scripts/`、`.github/`、`Dockerfile`、`cloudbuild.yaml`），先用繁體中文開 issue，簡短寫問題、原因與修法結論。程式會讀取的 prompt、skill 檔不算文件。純文件小修（錯字、補充說明）可免。
-   2. **跟 Plan 分工**：需要寫 Plan 時，issue 只寫為什麼要改並連到計畫文件，細節寫在計畫裡。
-   3. **PR 連回 issue**：PR 描述寫 `Closes #N`，合併時自動關閉 issue。
+5. **Issue 只在需要時開**
+   - 問題要討論、要記錄但暫時不修、或跨 repo 交接時，用繁體中文開 issue，寫問題、原因與修法結論；PR 描述寫 `Closes #N`。
+   - 馬上就修的小問題直接開 PR，不必先開 issue。
+
+6. **避免鑽牛角尖**
+   - **先問會不會影響使用者**：只影響排查工具自身措辭、或只影響過渡期／歷史資料的問題，預設不修，最多開 issue 記一筆。
+   - **不依單一案例調整**：prompt、SOP 與工具行為不因一筆 run 就改；同類問題重複出現（至少 2～3 次）再處理。
+   - **不修「修正的修正」**：要改剛加上的說明、門檻或特例之前，先停下來確認是否值得；會隨時間消失的問題不加門檻與特例。
+   - **流程成本不可超過改動本身**：小改動不要疊 issue、Plan、review 留言與 stacked PR。拿不準時先問人類要不要做，不要自行擴大範圍。
 
 ## 2. 關鍵架構與實作約束
 
